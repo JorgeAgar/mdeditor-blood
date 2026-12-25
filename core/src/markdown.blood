@@ -112,7 +112,7 @@ pub struct ListItem {
 @derive(Eq, Hash, Show)
 pub enum Block {
     Heading { level: u8, text: RichText, slug: str }
-    Paragraph { text: RichText }
+    Paragraph { text: RichText, start: u64, end: u64 }
     Images { images: Vec<Image> }
     Code { lang: str, code: str, highlights: Vec<Highlight>, start: u64, end: u64 }
     Quote { callout: Option<Callout>, blocks: Vec<Block> }
@@ -857,7 +857,7 @@ priv fn close_quote(mut stack: Vec<Container>, mut doc: Document, end_pos: u64) 
             let callout: Option<Callout> = .None
             if blocks.len() > 0u64 {
                 let first = blocks[0u64].clone()
-                if first is .Paragraph { text } {
+                if first is .Paragraph { text, start, end } {
                     if parse_callout_marker(text.text) is .Some(pair) {
                         callout = .Some(pair.0)
                         let cut = pair.1
@@ -867,6 +867,7 @@ priv fn close_quote(mut stack: Vec<Container>, mut doc: Document, end_pos: u64) 
                                 rest.push(blocks[idx].clone())
                             }
                             blocks = rest
+                            if !child_starts.is_empty() { let _ = try { child_starts.remove(0u64)? } catch { _ => 0u64 } }
                         } else {
                             let trimmed_text = text.text[cut..text.text.len()].clone()
                             let new_spans: Vec<Span> = Vec.new<Span>()
@@ -878,6 +879,7 @@ priv fn close_quote(mut stack: Vec<Container>, mut doc: Document, end_pos: u64) 
                                 }
                             }
                             blocks[0u64] = .Paragraph {
+                                start, end,
                                 text: RichText { text: move trimmed_text, spans: move new_spans, links: text.links }
                             }
                         }
@@ -1016,7 +1018,7 @@ priv fn process_md_batch(
                 let ir = parse_rich_inlines(mut inlines, hbytes, false, editor_mode, fn_labels)
                 if editor_mode && level == 2u64 {
                     if setext_dash_rule_offset(raw, abs_start, abs_end) is .Some(dash_off) {
-                        push_block_to(mut stack, mut doc, .Paragraph { text: move ir.rt }, abs_start, dash_off, Vec.new<u64>())
+                        push_block_to(mut stack, mut doc, .Paragraph { text: move ir.rt, start: abs_start, end: dash_off }, abs_start, dash_off, Vec.new<u64>())
                         push_block_to(mut stack, mut doc, .Rule, dash_off, abs_end, Vec.new<u64>())
                         continue
                     }
@@ -1037,7 +1039,7 @@ priv fn process_md_batch(
                             if ir.only_images {
                                 push_block_to(mut stack, mut doc, .Images { images: move ir.images }, abs_start, abs_end, Vec.new<u64>())
                             } else if !ir.rt.text.is_empty() {
-                                push_block_to(mut stack, mut doc, .Paragraph { text: move ir.rt }, abs_start, abs_end, Vec.new<u64>())
+                                push_block_to(mut stack, mut doc, .Paragraph { text: move ir.rt, start: abs_start, end: abs_end }, abs_start, abs_end, Vec.new<u64>())
                             }
                         }
                     }
@@ -1046,7 +1048,7 @@ priv fn process_md_batch(
                     if ir.only_images {
                         push_block_to(mut stack, mut doc, .Images { images: move ir.images }, abs_start, abs_end, Vec.new<u64>())
                     } else {
-                        push_block_to(mut stack, mut doc, .Paragraph { text: move ir.rt }, abs_start, abs_end, Vec.new<u64>())
+                        push_block_to(mut stack, mut doc, .Paragraph { text: move ir.rt, start: abs_start, end: abs_end }, abs_start, abs_end, Vec.new<u64>())
                     }
                 }
             }

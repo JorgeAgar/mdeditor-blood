@@ -50,7 +50,7 @@ test "markdown parsing blocks inline math mermaid tables footnotes callouts" {
 
     // Inline math + footnote ref in paragraph
     match doc.blocks[2u64] {
-        .Paragraph { text } => {
+        .Paragraph { text, .. } => {
             assert text.text.contains("x²")
             assert text.text.contains("α")
             assert text.text.contains("≤")
@@ -354,7 +354,7 @@ test "inline math protects underscores and asterisks from markdown emphasis" {
     let doc = parse("Check $$\\alpha_i \\le \\beta_{ij}$$, $$a * b + c * d$$, `$$x_1$$`, and $$5 and $$10.")
     assert doc.blocks.len() == 1u64
     match doc.blocks[0u64] {
-        .Paragraph { text } => {
+        .Paragraph { text, .. } => {
             assert text.text.contains("αᵢ")
             assert text.text.contains("≤")
             assert text.text.contains("βᵢⱼ")
@@ -479,7 +479,7 @@ test "Unicode footnote references share case folding with navigation" {
     assert folded_label("a/b") != folded_label("ab")
     let doc = parse_editor("See [^STRASSE].\n\n[^Straße]: note")
     assert footnote_place(doc, "strasse").is_some()
-    if doc.blocks[0u64] is .Paragraph { text } { assert text.links.len() == 1u64 }
+    if doc.blocks[0u64] is .Paragraph { text, .. } { assert text.links.len() == 1u64 }
 }
 
 test "nested code offsets skip quote and list prefixes" {
@@ -513,4 +513,37 @@ test "inline TeX retains alphabet distinctions and nested symbols" {
     assert latex_to_unicode("\\boldsymbol{\\theta}").text == "𝛉"
     assert latex_to_unicode("\\mathsf{T}").text == "𝖳"
     assert latex_to_unicode("\\mathbf{B}").text == "𝐁"
+}
+
+test "preview anchors account for code chunk line count and zoom" {
+    let src = std.bytes.Bytes.new()
+    src.push_str("```\n")
+    for _ in 0u64..130u64 { src.push_str("x\n") }
+    src.push_str("```\n\nAfter")
+    let rows = Rows.from_document(parse_editor(std.bytes.Bytes.into_str(move src) ?? ""))
+    assert rows.items.len() == 4u64
+    assert rows.estimated_top(0u64, 1.0) == 0.0
+    assert rows.estimated_top(3u64, 1.0) > 2200.0
+    assert rows.estimated_top(3u64, 2.0) > 4400.0
+}
+
+test "repeated nested paragraphs and multiline quotes map to the chosen occurrence" {
+    let quote = "> same\n> same\n"
+    let q = parse_editor(quote)
+    let p = SelPos { key: SelKey { path: [0u64, 0u64] }, offset: 5u64 }
+    assert rendered_offset(q, quote, p, false) == .Some(9u64)
+    let list = "- same\n  - same\n  - same\n"
+    let doc = parse_editor(list)
+    let pos = SelPos { key: SelKey { path: [0u64, 0u64, 1u64, 1u64, 0u64] }, offset: 0u64 }
+    assert rendered_offset(doc, list, pos, false) == .Some(20u64)
+}
+
+test "reload anchors ignore shifted nested and fenced source ranges" {
+    let before = parse("> text\n\n- item\n\n~~~rust\nfn f() {}\n~~~\n")
+    let after = parse("added\n\n> text\n\n- item\n\n~~~rust\nfn f() {}\n~~~\n")
+    for i in 0u64..3u64 {
+        let (index, exact) = find_moved_block(before.blocks.view_of(), after.blocks.view_of(), i)
+        assert exact
+        assert index == i + 1u64
+    }
 }

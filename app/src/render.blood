@@ -304,8 +304,8 @@ pub fn ensure_row_layout(mut v: Viewer, tab_ix: u64, win_w: f64) needs { HostFfi
         let hs: Vec<f64> = Vec.with_capacity<f64>(n)
         let ys: Vec<f64> = Vec.with_capacity<f64>(n)
         let y = CONTENT_PAD_TOP
-        let est_h = 36.0 * zoom
-        for _ in 0u64..n {
+        for i in 0u64..n {
+            let est_h = v.tabs.items[tab_ix].rows.items[i].estimated_height(zoom)
             ys.push(y)
             hs.push(est_h)
             y = y + est_h
@@ -358,7 +358,7 @@ priv fn draw_block(
             let bot_pad = if level <= 2u8 { 9.0 } else { 4.0 }
             top_pad + h + bot_pad + (if depth == 0u64 { 12.0 } else { 4.0 })
         }
-        .Paragraph { text } => {
+        .Paragraph { text, .. } => {
             let skey = mdcore.SelKey { path: key_prefix }
             let sr: Option<mdcore.ByteRange> = if sel is .Some(s) { s.range_for(skey, text.text.len()) } else { .None }
             let sp = pack_richtext_spans_ex(text, theme, sr, 0u32, completed)
@@ -815,6 +815,17 @@ priv fn draw_preview(mut v: Viewer, win_w: f64, win_h: f64, vp_top: f64) needs {
     let base_fs = 16.0 * zoom
 
     ensure_row_layout(mut v, ti, win_w)
+    // Source mode has a separate content height. Restore the preview extent
+    // even when its measured rows survived an unchanged round trip.
+    let n = v.tabs.items[ti].row_y.len()
+    if n > 0u64 {
+        let last = n - 1u64
+        v.tabs.items[ti].content_h = v.tabs.items[ti].row_y[last] + v.tabs.items[ti].row_heights[last] + 80.0
+    } else { v.tabs.items[ti].content_h = 0.0 }
+    let room = v.tabs.items[ti].content_h - vp_h
+    if v.tabs.items[ti].scroll_y > room {
+        v.tabs.items[ti].scroll_y = if room > 0.0 { room } else { 0.0 }
+    }
 
     HostFfi.clip_push(h, 0.0, vp_top, win_w, vp_h)
 
@@ -1342,7 +1353,7 @@ priv fn draw_preview(mut v: Viewer, win_w: f64, win_h: f64, vp_top: f64) needs {
 
     // Trailing virtual line caret at EOF (VirtualLine::AfterFence)
     if v.tabs.items[ti].live is .Some(lv) && lv.trailing {
-        let end_y = vp_top + cur_y - scroll_y
+        let end_y = vp_top + (if lv.row + 1u64 < n_rows { v.tabs.items[ti].row_y[lv.row + 1u64] } else { v.tabs.items[ti].content_h - 80.0 }) - scroll_y
         HostFfi.fill_rect(h, col_x, end_y, 2.0, base_fs * 1.4, 0.0, theme.accent.pack())
         reveal_caret_y = .Some((end_y, end_y + base_fs * 1.4))
     }
@@ -1423,6 +1434,14 @@ priv fn draw_source(mut v: Viewer, win_w: f64, win_h: f64, vp_top: f64) needs { 
     let text_x = gutter_w + pad
     let content_h = total_lines.to_f64() * line_h + pad * 2.0 + 48.0
     v.tabs.items[ti].content_h = content_h
+    if v.tabs.items[ti].scroll_y + vp_h > content_h {
+        let clamped = if content_h > vp_h { content_h - vp_h } else { 0.0 }
+        // A short source view may not reach the mapped preview row.
+        if v.tabs.items[ti].mode_origin is .Some(origin) && origin.3 == v.tabs.items[ti].scroll_y {
+            v.tabs.items[ti].mode_origin = .Some((origin.0, origin.1, origin.2, clamped, origin.4))
+        }
+        v.tabs.items[ti].scroll_y = clamped
+    }
 
     let caret = v.tabs.items[ti].caret
     let anchor = v.tabs.items[ti].anchor

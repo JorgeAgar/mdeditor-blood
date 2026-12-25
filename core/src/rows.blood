@@ -152,6 +152,43 @@ pub fn Rows.row_for_place(r: Rows, place: Place) -> u64 {
     start
 }
 
+// Source offsets and syntax highlighting can change without changing the anchor.
+priv fn same_children(a: Vec<Block>, b: Vec<Block>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !same_content(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn same_content(a: Block, b: Block) -> bool {
+    match a {
+        .Paragraph { text, .. } => {
+            if b is .Paragraph { text: other, .. } { return text == other }
+        }
+        .Code { lang, code, .. } => {
+            if b is .Code { lang: l, code: c, .. } { return lang == l && code == c }
+        }
+        .List { start, items } => {
+            if b is .List { start: n, items: other } {
+                if start != n || items.len() != other.len() { return false }
+                for i in 0u64..items.len() {
+                    if items[i].checked != other[i].checked || !same_children(items[i].blocks, other[i].blocks) { return false }
+                }
+                return true
+            }
+        }
+        .Quote { callout, blocks } => {
+            if b is .Quote { callout: c, blocks: children } { return callout == c && same_children(blocks, children) }
+        }
+        .Footnote { label, blocks } => {
+            if b is .Footnote { label: l, blocks: children } { return label == l && same_children(blocks, children) }
+        }
+        _ => return a == b,
+    }
+    false
+}
+
 /// Content-based block remapping on reload: finds where `old_ix` moved in `new_blocks`.
 pub fn find_moved_block(old_blocks: [Block], new_blocks: [Block], old_ix: u64) -> (u64, bool) {
     let on = old_blocks.len()
@@ -162,14 +199,14 @@ pub fn find_moved_block(old_blocks: [Block], new_blocks: [Block], old_ix: u64) -
     // Common prefix
     let pref: u64 = 0u64
     let min_n = if on < nn { on } else { nn }
-    while pref < min_n && old_blocks[pref] == new_blocks[pref] {
+    while pref < min_n && same_content(old_blocks[pref], new_blocks[pref]) {
         pref = pref + 1u64
     }
     if old_ix < pref { return (old_ix, true) }
 
     // Common suffix
     let suff: u64 = 0u64
-    while suff < (min_n - pref) && old_blocks[on - 1u64 - suff] == new_blocks[nn - 1u64 - suff] {
+    while suff < (min_n - pref) && same_content(old_blocks[on - 1u64 - suff], new_blocks[nn - 1u64 - suff]) {
         suff = suff + 1u64
     }
     if old_ix >= on - suff {
@@ -187,7 +224,7 @@ pub fn find_moved_block(old_blocks: [Block], new_blocks: [Block], old_ix: u64) -
     let best: Option<u64> = .None
     let best_dist: u64 = 0xffff_ffff_ffff_ffffu64
     for ni in pref..new_mid_end {
-        if new_blocks[ni] == old_blocks[old_ix] {
+        if same_content(new_blocks[ni], old_blocks[old_ix]) {
             let dist = if ni >= guess { ni - guess } else { guess - ni }
             if dist < best_dist {
                 best = .Some(ni)
@@ -218,4 +255,26 @@ pub fn remap_row(old_doc: Document, old_rows: Rows, new_doc: Document, new_rows:
     } else {
         (base, false)
     }
+}
+
+/// Use the same estimates when building the viewport and restoring an anchor.
+pub fn RowKind.estimated_height(row: RowKind, zoom: f64) -> f64 {
+    match row {
+        .CodeChunk { line_start, line_end, chunk, last, .. } => {
+            let padding = (if chunk == 0u64 { 16.0 } else { 2.0 }) + (if last { 32.0 } else { 2.0 })
+            (line_end - line_start).to_f64() * 17.0 * zoom + padding
+        }
+        .TableHeader { .. } => 29.0 * zoom + 16.0,
+        .TableRow { last, .. } => 29.0 * zoom + (if last { 24.0 } else { 0.0 }),
+        _ => 36.0 * zoom,
+    }
+}
+
+pub fn Rows.estimated_top(rows: Rows, index: u64, zoom: f64) -> f64 {
+    let y = 0.0
+    for i in 0u64..index {
+        if i >= rows.items.len() { break }
+        y = y + rows.items[i].estimated_height(zoom)
+    }
+    y
 }

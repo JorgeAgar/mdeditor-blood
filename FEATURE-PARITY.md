@@ -18,9 +18,16 @@ The comparison below records the original baseline. The following notes supersed
 - Compound state diagrams now render child graphs with their own transitions. Inline TeX maps calligraphic, bold, sans and monospace alphabets, and display math attempts native typesetting before compatibility substitutions.
 - Remote images use libcurl directly. Completed downloads release their slots, and PNG/JPEG decoding runs on the download thread. A local HTTP test displayed the expected 64 × 64 PNG. Local ICO, TIFF and animated WebP samples rendered their first frame. GIF and WebP decoding now use memory and frame budgets.
 
+**Third implementation pass**
+
+- Preview selection now uses paragraph source ranges and matches individual lines in multiline quotes. Tests cover repeated text in nested lists and quoted paragraphs.
+- Reload compares block content independently of source offsets. Regression tests cover insertions before paragraphs, lists, quotes and code fences. Long code chunks and table rows now have separate height estimates.
+- Resizing retains measured heights for remeasurement as rows enter view. Zoom scales the cached layout and scroll positions. Both views clamp scrolling to the available height. An unchanged mode round trip restores the live editor, including its table cell and grid selection. Exact cell restoration still needs a windowed test.
+- All nine Markdown fixtures rendered offscreen. The Wayland startup check and isolated X11 checks for fenced editing, quoted code, word replacement, save safeguards and remote PNG display passed. In the large code fixture, inserting a paragraph at the top and pressing F5 left the sampled 750 × 560 viewport region pixel-identical.
+
 **Remaining differences**
 
-- Selection mapping refuses ambiguous source ranges. Repeated nested prose, multiline quotes, mixed quote/list prefixes, movement through blank lines around fences and exact position restoration need more coverage.
+- Selection mapping refuses ambiguous source ranges. Mixed quote/list prefixes, movement through blank lines around fences and exact position restoration need more coverage.
 - Vim counts across multiple formatted blocks, Visual Block column alignment and operator-pending motions still need comparison. Cell navigation uses displayed byte offsets. Scroll anchoring does not yet preserve every pending movement.
 - File errors show an error kind rather than the full OS message. Non-UTF-8 Linux filenames are not round-tripped. IME surrounding-text deletion is not implemented.
 - Nested footnote definitions and advanced Rust lexical cases still need comparison. Diagram support covers a subset of Mermaid syntax. C4 uses flowchart layout, flowchart class styling uses the fallback graph layout, and advanced layout and TeX fidelity remain incomplete. Diagram and equation layout, local image decoding and several remote formats still run on the UI thread. Remote downloads have a 64 MiB limit and a 60-second timeout.

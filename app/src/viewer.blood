@@ -203,6 +203,26 @@ priv fn ensure_buffer(mut tab: Tab) needs { std.sys.Fs, HostFfi } {
     }
 }
 
+priv fn rescale_layout(mut v: Viewer, previous: f64) {
+    let ratio = v.prefs.zoom_scale() / previous
+    if ratio == 1.0 { return }
+    for t in mut v.tabs.items {
+        t.motion.stop()
+        t.preferred_x = .None
+        t.scroll_y = t.scroll_y * ratio
+        t.scroll_x = t.scroll_x * ratio
+        t.saved_preview_scroll = t.saved_preview_scroll * ratio
+        t.saved_source_scroll = t.saved_source_scroll * ratio
+        if t.mode_origin is .Some(origin) {
+            t.mode_origin = .Some((origin.0, origin.1, origin.2, origin.3 * ratio, origin.4))
+        }
+        for i in 0u64..t.row_y.len() {
+            t.row_y[i] = CONTENT_PAD_TOP + (t.row_y[i] - CONTENT_PAD_TOP) * ratio
+            t.row_heights[i] = t.row_heights[i] * ratio
+        }
+    }
+}
+
 priv fn current_top_row(tab: Tab) -> u64 {
     let n = tab.row_y.len()
     if n == 0u64 { return 0u64 }
@@ -244,8 +264,8 @@ priv fn reparse_tab(mut tab: Tab, zoom: f64) {
     tab.rows = move new_rows
     tab.row_heights.clear()
     tab.row_y.clear()
-    if mapped_row > 0u64 {
-        let ny = CONTENT_PAD_TOP + mapped_row.to_f64() * (36.0 * zoom) + old_offset
+    if tab.mode is .Preview {
+        let ny = CONTENT_PAD_TOP + tab.rows.estimated_top(mapped_row, zoom) + old_offset
         tab.scroll_y = if ny > 0.0 { ny } else { 0.0 }
     }
 }
@@ -478,7 +498,7 @@ pub fn toggle_mode(mut v: Viewer) needs { std.sys.Fs, HostFfi } {
                 v.tabs.items[ti].scroll_y = src_ln.to_f64() * line_h
             }
             if v.tabs.items[ti].buf is .Some(b) {
-                v.tabs.items[ti].mode_origin = .Some((b.rev, v.tabs.items[ti].caret, v.tabs.items[ti].anchor, v.tabs.items[ti].scroll_y, v.tabs.items[ti].live.is_some()))
+                v.tabs.items[ti].mode_origin = .Some((b.rev, v.tabs.items[ti].caret, v.tabs.items[ti].anchor, v.tabs.items[ti].scroll_y, v.tabs.items[ti].live))
             }
             v.tabs.items[ti].live = .None
             v.tabs.items[ti].mode = .Source
@@ -491,7 +511,8 @@ pub fn toggle_mode(mut v: Viewer) needs { std.sys.Fs, HostFfi } {
                 v.tabs.items[ti].mode = .Preview
                 v.tabs.items[ti].scroll_y = v.tabs.items[ti].saved_preview_scroll
                 v.tabs.items[ti].vim.reset_to_normal()
-                if origin.4 { activate_live_at(mut v.tabs.items[ti], origin.1) }
+                v.tabs.items[ti].live = origin.4
+                v.tabs.items[ti].mode_origin = .None
                 v.needs_redraw = true
                 return
             }
@@ -502,7 +523,7 @@ pub fn toggle_mode(mut v: Viewer) needs { std.sys.Fs, HostFfi } {
             reparse_tab(mut v.tabs.items[ti], zoom)
             if v.tabs.items[ti].buf is .Some(b) {
                 let target_row = mdcore.source_line_to_preview_row(v.tabs.items[ti].doc, v.tabs.items[ti].rows, b, top_ln)
-                v.tabs.items[ti].scroll_y = CONTENT_PAD_TOP + target_row.to_f64() * 36.0 * zoom
+                v.tabs.items[ti].scroll_y = CONTENT_PAD_TOP + v.tabs.items[ti].rows.estimated_top(target_row, zoom)
             }
             v.tabs.items[ti].mode = .Preview
         }
@@ -671,7 +692,7 @@ pub fn reload_active_tab(mut v: Viewer, explicit: bool) needs { std.sys.Fs, Host
             let new_rows = mdcore.Rows.from_document(new_doc)
             let top_row = current_top_row(v.tabs.items[ti])
             let old_off = if top_row < v.tabs.items[ti].row_y.len() { v.tabs.items[ti].scroll_y - v.tabs.items[ti].row_y[top_row] } else { 0.0 }
-            let (mapped_row, _) = mdcore.remap_row(v.tabs.items[ti].doc, v.tabs.items[ti].rows, new_doc, new_rows, top_row)
+            let (mapped_row, keep_offset) = mdcore.remap_row(v.tabs.items[ti].doc, v.tabs.items[ti].rows, new_doc, new_rows, top_row)
             v.tabs.items[ti].mode_origin = .None
             v.tabs.items[ti].raw_preview = text.clone()
             if v.tabs.items[ti].buf.is_some() {
@@ -681,8 +702,8 @@ pub fn reload_active_tab(mut v: Viewer, explicit: bool) needs { std.sys.Fs, Host
             v.tabs.items[ti].rows = move new_rows
             v.tabs.items[ti].row_heights.clear()
             v.tabs.items[ti].row_y.clear()
-            if mapped_row > 0u64 {
-                let ny = CONTENT_PAD_TOP + mapped_row.to_f64() * (36.0 * zoom) + old_off
+            if v.tabs.items[ti].mode is .Preview {
+                let ny = CONTENT_PAD_TOP + v.tabs.items[ti].rows.estimated_top(mapped_row, zoom) + (if keep_offset || old_off < 0.0 { old_off } else { 0.0 })
                 v.tabs.items[ti].scroll_y = if ny > 0.0 { ny } else { 0.0 }
             }
             v.tabs.items[ti].doc_sel = .None
@@ -1007,13 +1028,11 @@ priv fn handle_settings_action(mut v: Viewer, act: str) needs { std.sys.Env, std
         if v.prefs.vim_mode != v.settings.draft.vim_mode {
             for t in mut v.tabs.items { t.vim = mdcore.VimState.new() }
         }
+        let previous_zoom = v.prefs.zoom_scale()
         v.prefs = v.settings.draft.clone()
         v.theme = resolve_theme(v.prefs.theme, v.system_dark)
         apply_fonts(v.host, v.prefs)
-        for t in mut v.tabs.items {
-            t.row_heights.clear()
-            t.row_y.clear()
-        }
+        rescale_layout(mut v, previous_zoom)
         v.settings.open = false
         v.settings.font_picker_target = 0u8
         v.settings.recording_keybind = .None
@@ -1232,14 +1251,16 @@ pub fn handle_key_down(mut v: Viewer, mods: u64, key: str, text: str) needs { st
         return
     }
     if matches_bind(v.prefs, stroke, "ctrl-+") || matches_bind(v.prefs, stroke, "ctrl-=") || stroke == "ctrl-shift-+" || stroke == "ctrl-shift-=" {
+        let previous_zoom = v.prefs.zoom_scale()
         v.prefs.zoom_step(10i64)
-        for t in mut v.tabs.items { t.row_heights.clear(); t.row_y.clear() }
+        rescale_layout(mut v, previous_zoom)
         v.needs_redraw = true
         return
     }
     if matches_bind(v.prefs, stroke, "ctrl--") || stroke == "ctrl-shift--" {
+        let previous_zoom = v.prefs.zoom_scale()
         v.prefs.zoom_step(-10i64)
-        for t in mut v.tabs.items { t.row_heights.clear(); t.row_y.clear() }
+        rescale_layout(mut v, previous_zoom)
         v.needs_redraw = true
         return
     }
@@ -2759,19 +2780,22 @@ pub fn handle_wheel(mut v: Viewer, mods: u64, dx: f64, dy: f64, precise: bool) n
             v.zoom_wheel_accum = v.zoom_wheel_accum + dy
             if v.zoom_wheel_accum <= -40.0 {
                 v.zoom_wheel_accum = 0.0
+                let previous_zoom = v.prefs.zoom_scale()
                 v.prefs.zoom_step(10i64)
-                for t in mut v.tabs.items { t.row_heights.clear(); t.row_y.clear() }
+                rescale_layout(mut v, previous_zoom)
                 v.needs_redraw = true
             } else if v.zoom_wheel_accum >= 40.0 {
                 v.zoom_wheel_accum = 0.0
+                let previous_zoom = v.prefs.zoom_scale()
                 v.prefs.zoom_step(-10i64)
-                for t in mut v.tabs.items { t.row_heights.clear(); t.row_y.clear() }
+                rescale_layout(mut v, previous_zoom)
                 v.needs_redraw = true
             }
         } else if dy != 0.0 {
             let delta: i64 = if dy < 0.0 { 10i64 } else { -10i64 }
+            let previous_zoom = v.prefs.zoom_scale()
             v.prefs.zoom_step(delta)
-            for t in mut v.tabs.items { t.row_heights.clear(); t.row_y.clear() }
+            rescale_layout(mut v, previous_zoom)
             v.needs_redraw = true
         }
         return
@@ -2901,10 +2925,8 @@ pub fn run_viewer_loop(mut v: Viewer) needs { std.sys.Clock, std.sys.Dns, std.sy
                     resume_pending_close(mut v)
                 }
                 2u64 => {
-                    for t in mut v.tabs.items {
-                        t.row_heights.clear()
-                        t.row_y.clear()
-                    }
+                    // Keep measured heights as estimates. The visible rows are
+                    // measured again at the new width on the next draw.
                     v.needs_redraw = true
                 }
                 3u64 => { v.needs_redraw = true }

@@ -89,7 +89,7 @@ priv fn collect_block_pieces(blk: Block, move prefix: Vec<u64>, sep: PieceSep, m
         .Heading { text, .. } => {
             out.push(TextPiece { key: SelKey { path: prefix }, text: text.text.clone(), sep_before: sep })
         }
-        .Paragraph { text } => {
+        .Paragraph { text, .. } => {
             out.push(TextPiece { key: SelKey { path: prefix }, text: text.text.clone(), sep_before: sep })
         }
         .Code { code, .. } => {
@@ -285,6 +285,10 @@ pub fn rendered_offset(doc: Document, src: str, pos: SelPos, end_bias: bool) -> 
             if child + 1u64 < doc.children[bi].len() { end = doc.children[bi][child + 1u64] }
         }
     }
+    if paragraph_span(doc.blocks[bi], path.view_of(), 1u64) is .Some(span) {
+        start = span.start
+        end = span.end
+    }
     if start >= end || end > src.len() { return .None }
     let pieces = Vec.new<TextPiece>()
     collect_block_pieces(doc.blocks[bi], [bi], .BlankLine, mut pieces)
@@ -296,6 +300,9 @@ pub fn rendered_offset(doc: Document, src: str, pos: SelPos, end_bias: bool) -> 
         let at = std.bytes.find(bytes, start, end, needle)
         if at < end && std.bytes.find(bytes, at + 1u64, end, needle) >= end {
             return .Some(at + pos.offset)
+        }
+        if piece.text.contains("\n") {
+            return multiline_position(src, start, end, piece.text, pos.offset, end_bias)
         }
         let dt = build_display_text(src[start..end].clone(), 0u64, 0u64)
         let display: [u8] = dt.display
@@ -377,4 +384,57 @@ pub fn fence_prefix(opening: str) -> u64 {
     while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '>' || bytes[i] == '\t') { i = i + 1u64 }
     if i + 3u64 > bytes.len() { return 0u64 }
     if (bytes[i] == 96u8 || bytes[i] == '~') && bytes[i + 1u64] == bytes[i] && bytes[i + 2u64] == bytes[i] { i } else { 0u64 }
+}
+
+priv fn paragraph_span(blk: Block, path: [u64], at: u64) -> Option<ByteRange> {
+    if at == path.len() {
+        if blk is .Paragraph { start, end, .. } { return .Some(ByteRange { start, end }) }
+        return .None
+    }
+    let i = path[at]
+    match blk {
+        .Quote { blocks, .. } => {
+            if i < blocks.len() { return paragraph_span(blocks[i], path, at + 1u64) }
+        }
+        .List { items, .. } => {
+            if i < items.len() && at + 1u64 < path.len() && path[at + 1u64] < items[i].blocks.len() {
+                return paragraph_span(items[i].blocks[path[at + 1u64]], path, at + 2u64)
+            }
+        }
+        _ => (),
+    }
+    .None
+}
+
+/// Advance both strings one physical line at a time so repeated lines are
+/// disambiguated by their ordinal, even when every line has a quote prefix.
+priv fn multiline_position(src: str, start: u64, end: u64, text: str, offset: u64, end_bias: bool) -> Option<u64> {
+    let raw: [u8] = src
+    let shown: [u8] = text
+    let s = start
+    let d = 0u64
+    while s < end && d <= offset {
+        let e = std.bytes.find_byte(raw, s, end, '\n')
+        let right = std.bytes.find_byte(shown, d, shown.len(), '\n')
+        if offset <= right {
+            let line = src[s..e].clone()
+            let prefix = quote_prefix(line).0
+            let dt = build_display_text(line[prefix..line.len()].clone(), 0u64, 0u64)
+            let bytes: [u8] = dt.display
+            let target = shown[d..right]
+            if target.is_empty() { return .Some(s + prefix) }
+            let ix = std.bytes.find(bytes, 0u64, bytes.len(), target)
+            if ix == bytes.len() || std.bytes.find(bytes, ix + 1u64, bytes.len(), target) < bytes.len() { return .None }
+            let mapped = ix + offset - d
+            for hidden in dt.hidden {
+                if hidden.start > mapped || (end_bias && hidden.start == mapped) { break }
+                mapped = mapped + hidden.end - hidden.start
+            }
+            if mapped + prefix <= line.len() { return .Some(s + prefix + mapped) }
+            return .None
+        }
+        s = e + 1u64
+        d = right + 1u64
+    }
+    .None
 }

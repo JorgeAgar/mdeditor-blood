@@ -19,6 +19,7 @@
 #define MD_EV_DIALOG_SAVE  13u
 #define MD_EV_THEME_CHANGE 14u
 #define MD_EV_FOCUS        15u
+#define MD_EV_INPUT_EDIT   17u
 #define MD_EV_MOUSE_LEAVE  16u
 
 // Modifier bits
@@ -49,6 +50,7 @@
 #define MD_SPAN_MONO      16u
 #define MD_SPAN_SEMIBOLD  32u
 
+uint64_t md_host_input_context(uint64_t raw, const uint8_t *text, size_t len, uint64_t cursor, uint64_t anchor, uint64_t tab, uint64_t offset);
 void md_host_input_area(uint64_t raw, double x, double y, double height);
 
 // Lifecycle & timing
@@ -146,6 +148,8 @@ uint64_t md_host_fetch_url_async(uint64_t h, const uint8_t *url, size_t url_len)
 uint64_t md_host_fetch_poll(uint64_t h, const uint8_t *url, size_t url_len, uint8_t *dst, size_t dst_cap);
 uint64_t md_host_list_fonts(uint8_t *dst, size_t dst_cap);
 uint64_t md_host_file_stat(const uint8_t *path, size_t path_len, uint64_t *out_info, size_t out_len);
+uint64_t md_host_error_text(uint64_t code, uint8_t *dst, size_t cap);
+// 1 success, 2 collision, 3 protected destination, 4 + errno on OS failure.
 uint64_t md_host_atomic_write(const uint8_t *path, size_t path_len, const uint8_t *data, size_t data_len, uint64_t no_clobber);
 uint64_t md_host_realpath(const uint8_t *path, size_t path_len, uint8_t *dst, size_t dst_cap);
 uint64_t md_host_decode_extra(uint64_t raw, uint64_t first, const uint8_t *bytes, size_t len,

@@ -523,3 +523,35 @@ pub fn cluster_break(s: str, p: u64) -> bool {
     }
     true
 }
+
+/// Wayland text-input-v3 offsets are UTF-8 bytes, including the entire selection.
+pub fn Buffer.input_window(buf: Buffer, caret: u64, anchor: u64) -> Option<ByteRange> {
+    let lo = if caret < anchor { caret } else { anchor }
+    let hi = if caret > anchor { caret } else { anchor }
+    if hi - lo > 4000u64 || buf.clamp_boundary(lo) != lo || buf.clamp_boundary(hi) != hi { return .None }
+    let room = (4000u64 - (hi - lo)) / 2u64
+    let start = if lo > room { lo - room } else { 0u64 }
+    let end = buf.clamp_boundary(start + 4000u64)
+    if end > 4000u64 { start = end - 4000u64 } else { start = 0u64 }
+    while buf.clamp_boundary(start) != start { start = start + 1u64 }
+    .Some(ByteRange { start, end })
+}
+
+/// A deletion and its optional replacement are one undo step. A deletion
+/// alone leaves the selection between the two deleted ranges intact.
+pub fn Buffer.input_edit(mut buf: Buffer, caret: u64, anchor: u64, before: u64, after: u64, commit: Option<str>) -> Option<(u64, u64)> {
+    let .Some(window) = buf.input_window(caret, anchor) else { return .None }
+    let lo = if caret < anchor { caret } else { anchor }
+    let hi = if caret > anchor { caret } else { anchor }
+    if before > lo - window.start || after > window.end - hi { return .None }
+    let start = lo - before
+    let end = hi + after
+    if buf.clamp_boundary(start) != start || buf.clamp_boundary(end) != end { return .None }
+    if commit is .Some(text) {
+        let pos = buf.edit(start, end, text, caret, false)
+        return .Some((pos, pos))
+    }
+    let keep = buf.text[lo..hi].clone()
+    let _ = buf.edit(start, end, keep, caret, false)
+    .Some((caret - before, anchor - before))
+}

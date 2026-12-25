@@ -450,7 +450,10 @@ typedef struct MdHost {
     char preedit[4096];
     SDL_Rect ime_area;
     char marked[4096], commit_text[4096];
-    bool ime_focused;
+    bool ime_focused, ime_committed;
+    char surrounding[4001];
+    uint32_t ime_before, ime_after, ime_serial;
+    uint64_t ime_cursor, ime_anchor, ime_tab, ime_offset, ime_generation;
     struct zwp_text_input_manager_v3 *input_manager;
     struct zwp_text_input_v3 *input;
     struct wp_viewporter *viewporter;
@@ -638,6 +641,7 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
             if (errno == EINTR) continue;
             return 0;
         }
+        if (!n) { errno = EIO; return 0; }
         off += (size_t)n;
     }
     return 1;
@@ -3336,8 +3340,17 @@ uint64_t md_host_file_stat(const uint8_t *path, size_t path_len, uint64_t *out_i
     return 1u;
 }
 
+uint64_t md_host_error_text(uint64_t code, uint8_t *dst, size_t cap) {
+    const char *message = strerror((int)code);
+    size_t n = strlen(message);
+    if (n > cap) n = cap;
+    memcpy(dst, message, n);
+    return n;
+}
+
 uint64_t md_host_atomic_write(const uint8_t *path, size_t path_len, const uint8_t *data, size_t data_len, uint64_t no_clobber) {
-    if (!path || path_len == 0 || path_len >= PATH_MAX - 64) return 0u;
+    if (!path || !path_len) return 4u + EINVAL;
+    if (path_len >= PATH_MAX - 64) return 4u + ENAMETOOLONG;
     char p[PATH_MAX];
     memcpy(p, path, path_len);
     p[path_len] = '\0';
@@ -3359,26 +3372,28 @@ uint64_t md_host_atomic_write(const uint8_t *path, size_t path_len, const uint8_
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof(tmp), "%s.mdeditor.%u.%llu.tmp", p, (unsigned)getpid(), (unsigned long long)(md_host_now_ns() & 0xfffffull));
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, orig_mode);
-    if (fd < 0) return 0u;
-    if (has_orig) fchmod(fd, orig_mode);
-    int ok = write_all_fd(fd, data, data_len);
-    if (ok && fsync(fd) != 0) ok = 0;
-    close(fd);
-    if (!ok) {
+    if (fd < 0) return 4u + errno;
+    int err = 0;
+    if (has_orig && fchmod(fd, orig_mode) != 0) err = errno;
+    if (!err && !write_all_fd(fd, data, data_len)) err = errno;
+    if (!err && fsync(fd) != 0) err = errno;
+    if (close(fd) != 0 && !err) err = errno;
+    if (err) {
         unlink(tmp);
-        return 0u;
+        return 4u + err;
     }
     if (no_clobber) {
         if (link(tmp, p) != 0) {
             int e = errno;
             unlink(tmp);
-            return (e == EEXIST) ? 2u : 0u;
+            return (e == EEXIST) ? 2u : 4u + e;
         }
         unlink(tmp);
     } else {
         if (rename(tmp, p) != 0) {
+            int e = errno;
             unlink(tmp);
-            return 0u;
+            return 4u + e;
         }
     }
     return 1u;

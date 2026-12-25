@@ -65,6 +65,7 @@ extern service HostFfi {
     fn ev_text(h: u64, mut dst: [u8]) -> u64 = "md_host_ev_text"
 
     fn begin_frame(h: u64, bg_rgba: u32) -> u64 = "md_host_begin_frame"
+    fn input_context(h: u64, text: [u8], cursor: u64, anchor: u64, tab: u64, offset: u64) -> u64 = "md_host_input_context"
     fn input_area(h: u64, x: f64, y: f64, height: f64) -> () = "md_host_input_area"
     fn end_frame(h: u64) -> () = "md_host_end_frame"
     fn save_png(h: u64, path: [u8]) -> u64 = "md_host_save_png"
@@ -113,6 +114,7 @@ extern service HostFfi {
     fn fetch_poll(h: u64, url: [u8], mut dst: [u8]) -> u64 = "md_host_fetch_poll"
     fn list_fonts(mut dst: [u8]) -> u64 = "md_host_list_fonts"
     fn file_stat(path: [u8], mut out_info: [u64]) -> u64 = "md_host_file_stat"
+    fn error_text(code: u64, mut dst: [u8]) -> u64 = "md_host_error_text"
     fn atomic_write(path: [u8], data: [u8], no_clobber: u64) -> u64 = "md_host_atomic_write"
     fn realpath(path: [u8], mut dst: [u8]) -> u64 = "md_host_realpath"
 }

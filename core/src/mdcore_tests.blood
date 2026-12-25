@@ -547,3 +547,26 @@ test "reload anchors ignore shifted nested and fenced source ranges" {
         assert index == i + 1u64
     }
 }
+
+test "input method correction validates byte ranges and undoes atomically" {
+    let b = Buffer.from_text("a🌱éz")
+    assert b.input_edit(5u64, 5u64, 1u64, 0u64, .None).is_none()
+    assert b.input_edit(5u64, 5u64, 0u64, 1u64, .None).is_none()
+    assert b.input_edit(5u64, 5u64, 4u64, 2u64, .Some("木")) == .Some((4u64, 4u64))
+    assert b.text == "a木z"
+    assert b.undo() == .Some(5u64)
+    assert b.text == "a🌱éz"
+    assert b.input_edit(1u64, 5u64, 1u64, 2u64, .None) == .Some((0u64, 4u64))
+    assert b.text == "🌱z"
+}
+
+test "input context fits the protocol limit without splitting UTF-8" {
+    let src = std.bytes.Bytes.new()
+    for _ in 0u64..2000u64 { src.push_str("木") }
+    let b = Buffer.from_text(std.bytes.Bytes.into_str(move src) ?? "")
+    assert b.input_window(0u64, 6000u64).is_none()
+    let .Some(r) = b.input_window(3000u64, 3003u64) else { assert false; return }
+    assert r.end - r.start <= 4000u64
+    assert r.start % 3u64 == 0u64 && r.end % 3u64 == 0u64
+    assert b.input_edit(3000u64, 3003u64, 2400u64, 0u64, .None).is_none()
+}

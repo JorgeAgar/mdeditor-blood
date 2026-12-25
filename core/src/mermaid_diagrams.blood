@@ -682,28 +682,46 @@ priv fn render_flowchart_fallback(src: str, dark: bool) -> Option<MermaidRender>
             cmds.push(.Text { x: mx - lw_lbl * 0.5, y: my - 8.0, w: lw_lbl, text: e.label.clone(), size: 11.5, mono: false, bold: false, align: 1u8, rgba: p.muted })
         }
     }
-    // Draw nodes
+    let styles = flow_styles(all_stmts)
     for nd in nodes {
+        let fill = p.surface
+        let stroke = p.accent
+        let ink = p.fg
+        if styles.get_view(nd.id) is .Some(style) {
+            let css = style.to_owned()
+            for attr in css.split(",") {
+                let pair = attr.split(":")
+                if pair.len() != 2u64 { continue }
+                if flow_color(pair[1u64].trim()) is .Some(value) {
+                    match pair[0u64].trim() {
+                        "fill" => { fill = value }
+                        "stroke" => { stroke = value }
+                        "color" => { ink = value }
+                        _ => (),
+                    }
+                }
+            }
+        }
         let rad = if nd.shape == 1u8 { nd.h * 0.5 } else if nd.shape == 3u8 { nd.h * 0.5 } else { 6.0 }
         if nd.shape == 2u8 {
             let cx = nd.x + nd.w * 0.5
             let cy = nd.y + nd.h * 0.5
-            cmds.push(.FillTri { x0: cx, y0: nd.y, x1: nd.x + nd.w, y1: cy, x2: nd.x, y2: cy, rgba: p.surface })
-            cmds.push(.FillTri { x0: cx, y0: nd.y + nd.h, x1: nd.x + nd.w, y1: cy, x2: nd.x, y2: cy, rgba: p.surface })
-            cmds.push(.Line { x0: cx, y0: nd.y, x1: nd.x + nd.w, y1: cy, lw: 1.5, rgba: p.accent, dash: 0.0 })
-            cmds.push(.Line { x0: nd.x + nd.w, y0: cy, x1: cx, y1: nd.y + nd.h, lw: 1.5, rgba: p.accent, dash: 0.0 })
-            cmds.push(.Line { x0: cx, y0: nd.y + nd.h, x1: nd.x, y1: cy, lw: 1.5, rgba: p.accent, dash: 0.0 })
-            cmds.push(.Line { x0: nd.x, y0: cy, x1: cx, y1: nd.y, lw: 1.5, rgba: p.accent, dash: 0.0 })
+            cmds.push(.FillTri { x0: cx, y0: nd.y, x1: nd.x + nd.w, y1: cy, x2: nd.x, y2: cy, rgba: fill })
+            cmds.push(.FillTri { x0: cx, y0: nd.y + nd.h, x1: nd.x + nd.w, y1: cy, x2: nd.x, y2: cy, rgba: fill })
+            cmds.push(.Line { x0: cx, y0: nd.y, x1: nd.x + nd.w, y1: cy, lw: 1.5, rgba: stroke, dash: 0.0 })
+            cmds.push(.Line { x0: nd.x + nd.w, y0: cy, x1: cx, y1: nd.y + nd.h, lw: 1.5, rgba: stroke, dash: 0.0 })
+            cmds.push(.Line { x0: cx, y0: nd.y + nd.h, x1: nd.x, y1: cy, lw: 1.5, rgba: stroke, dash: 0.0 })
+            cmds.push(.Line { x0: nd.x, y0: cy, x1: cx, y1: nd.y, lw: 1.5, rgba: stroke, dash: 0.0 })
         } else if nd.shape == 3u8 {
-            cmds.push(.FillCircle { cx: nd.x + nd.w * 0.5, cy: nd.y + nd.h * 0.5, rx: nd.w * 0.5, ry: nd.h * 0.5, rgba: p.surface })
-            cmds.push(.StrokeCircle { cx: nd.x + nd.w * 0.5, cy: nd.y + nd.h * 0.5, rx: nd.w * 0.5, ry: nd.h * 0.5, lw: 1.5, rgba: p.accent, dash: 0.0 })
+            cmds.push(.FillCircle { cx: nd.x + nd.w * 0.5, cy: nd.y + nd.h * 0.5, rx: nd.w * 0.5, ry: nd.h * 0.5, rgba: fill })
+            cmds.push(.StrokeCircle { cx: nd.x + nd.w * 0.5, cy: nd.y + nd.h * 0.5, rx: nd.w * 0.5, ry: nd.h * 0.5, lw: 1.5, rgba: stroke, dash: 0.0 })
         } else {
-            cmds.push(.FillRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r: rad, rgba: p.surface })
-            cmds.push(.StrokeRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r: rad, lw: 1.5, rgba: p.accent })
+            cmds.push(.FillRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r: rad, rgba: fill })
+            cmds.push(.StrokeRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r: rad, lw: 1.5, rgba: stroke })
         }
         cmds.push(.Text {
             x: nd.x + 6.0, y: nd.y + (nd.h - 17.0) * 0.5, w: nd.w - 12.0,
-            text: nd.label.clone(), size: 13.0, mono: false, bold: false, align: 1u8, rgba: p.fg,
+            text: nd.label.clone(), size: 13.0, mono: false, bold: false, align: 1u8, rgba: ink,
         })
     }
     .Some(MermaidRender { width: total_w, height: total_h, cmds })
@@ -722,6 +740,7 @@ priv struct SeqPart {
 }
 
 priv enum SeqItem {
+    Activation { participant: u64, begin: bool }
     Msg { from: u64, to: u64, label: str, dashed: bool, open: bool, cross: bool }
     Note { p0: u64, p1: u64, side: u8, text: str } // side: 0=over, 1=left, 2=right
     BlockStart { kind: str, label: str }
@@ -748,6 +767,7 @@ priv fn render_sequence_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRe
     let p = diagram_palette(dark)
     let parts: Vec<SeqPart> = Vec.new<SeqPart>()
     let idx_map: Map<str, u64> = Map.new<str, u64>()
+    let number = 0u64
     let items: Vec<SeqItem> = Vec.new<SeqItem>()
 
     for li in 1u64..lines.len() {
@@ -802,7 +822,15 @@ priv fn render_sequence_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRe
             items.push(.BlockEnd)
             continue
         }
-        if low.starts_with("activate ") || low.starts_with("deactivate ") || low.starts_with("autonumber") || low.starts_with("title") {
+        if low.starts_with("autonumber") { number = 1u64; continue }
+        if low.starts_with("activate ") || low.starts_with("deactivate ") {
+            let begin = low.starts_with("activate ")
+            let id = line[if begin { 9u64 } else { 11u64 }..line.len()].trim()
+            let participant = seq_get_part(mut parts, mut idx_map, id, "", false)
+            items.push(.Activation { participant, begin })
+            continue
+        }
+        if low.starts_with("title") {
             continue
         }
 
@@ -826,6 +854,8 @@ priv fn render_sequence_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRe
         if ap < line.len() {
             let lhs = line[0u64..ap].trim()
             let after = line[ap + al..line.len()].trim()
+            let begin = after.starts_with("+")
+            let finish = after.starts_with("-")
             // Strip optional activation `+`/`-` right after arrow
             if after.starts_with("+") || after.starts_with("-") {
                 after = after[1u64..after.len()].trim()
@@ -836,7 +866,13 @@ priv fn render_sequence_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRe
             if !lhs.is_empty() && !rhs.is_empty() {
                 let u = seq_get_part(mut parts, mut idx_map, lhs, "", false)
                 let v = seq_get_part(mut parts, mut idx_map, rhs, "", false)
+                if number > 0u64 {
+                    msg = "${number}. ${msg}"
+                    number = number + 1u64
+                }
+                if begin { items.push(.Activation { participant: v, begin: true }) }
                 items.push(.Msg { from: u, to: v, label: msg, dashed, open: open_ar, cross })
+                if finish { items.push(.Activation { participant: u, begin: false }) }
             }
         }
     }
@@ -865,8 +901,19 @@ priv fn render_sequence_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRe
     // Track open blocks `(start_y, kind, label)`
     let block_stack: Vec<(f64, str, str)> = Vec.new< (f64, str, str) >()
 
+    let active = Vec.new<Vec<f64>>()
+    for _ in parts { active.push(Vec.new<f64>()) }
     for it in items {
         match it {
+            .Activation { participant, begin } => {
+                if begin { active[participant].push(cur_y) }
+                else if !active[participant].is_empty() {
+                    let y = active[participant].pop() ?? cur_y
+                    let x = parts[participant].cx - 5.0 + 5.0 * active[participant].len().to_f64()
+                    cmds.push(.FillRect { x, y, w: 10.0, h: cur_y - y, r: 1.0, rgba: p.header })
+                    cmds.push(.StrokeRect { x, y, w: 10.0, h: cur_y - y, r: 1.0, lw: 1.0, rgba: p.accent })
+                }
+            }
             .Msg { from, to, label, dashed, open, cross } => {
                 let x0 = parts[from].cx
                 let x1 = parts[to].cx
@@ -964,6 +1011,19 @@ priv fn render_sequence_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRe
     for c in cmds { final_cmds.push(c.clone()) }
     for pt in parts {
         final_cmds.push(.Line { x0: pt.cx, y0: top_box_y + box_h, x1: pt.cx, y1: bot_box_y, lw: 1.2, rgba: p.border, dash: 5.0 })
+        if pt.is_actor {
+            for y in [top_box_y, bot_box_y] {
+                let x = pt.cx
+                final_cmds.push(.StrokeRect { x: x - 4.0, y: y - 7.0, w: 8.0, h: 8.0, r: 4.0, lw: 1.5, rgba: p.fg })
+                final_cmds.push(.Line { x0: x, y0: y + 1.0, x1: x, y1: y + 11.0, lw: 1.5, rgba: p.fg, dash: 0.0 })
+                final_cmds.push(.Line { x0: x - 8.0, y0: y + 5.0, x1: x + 8.0, y1: y + 5.0, lw: 1.5, rgba: p.fg, dash: 0.0 })
+                for dx in [-6.0f64, 6.0f64] {
+                    final_cmds.push(.Line { x0: x, y0: y + 11.0, x1: x + dx, y1: y + 18.0, lw: 1.5, rgba: p.fg, dash: 0.0 })
+                }
+                final_cmds.push(.Text { x: x - pt.w * 0.5, y: y + 19.0, w: pt.w, text: pt.label.clone(), size: 13.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+            }
+            continue
+        }
         // Top & bottom boxes
         let bx = pt.cx - pt.w * 0.5
         final_cmds.push(.FillRect { x: bx, y: top_box_y, w: pt.w, h: box_h, r: 5.0, rgba: p.surface })
@@ -1258,32 +1318,59 @@ priv fn st_upsert(mut nodes: Vec<StNode>, mut map: Map<str, u64>, id: str, kind:
 }
 
 priv fn render_state_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    render_states(lines, dark, 0u64)
+}
+
+priv fn translated(cmd: DiagramCmd, dx: f64, dy: f64) -> DiagramCmd {
+    match cmd {
+        .FillRect { x, y, w, h, r, rgba } => .FillRect { x: x + dx, y: y + dy, w, h, r, rgba },
+        .StrokeRect { x, y, w, h, r, lw, rgba } => .StrokeRect { x: x + dx, y: y + dy, w, h, r, lw, rgba },
+        .Line { x0, y0, x1, y1, lw, rgba, dash } => .Line { x0: x0 + dx, y0: y0 + dy, x1: x1 + dx, y1: y1 + dy, lw, rgba, dash },
+        .QuadBezier { x0, y0, cx, cy, x1, y1, lw, rgba, dash } => .QuadBezier { x0: x0 + dx, y0: y0 + dy, cx: cx + dx, cy: cy + dy, x1: x1 + dx, y1: y1 + dy, lw, rgba, dash },
+        .Arc { cx, cy, rad, a0, a1, lw, rgba } => .Arc { cx: cx + dx, cy: cy + dy, rad, a0, a1, lw, rgba },
+        .FillTri { x0, y0, x1, y1, x2, y2, rgba } => .FillTri { x0: x0 + dx, y0: y0 + dy, x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy, rgba },
+        .FillCircle { cx, cy, rx, ry, rgba } => .FillCircle { cx: cx + dx, cy: cy + dy, rx, ry, rgba },
+        .StrokeCircle { cx, cy, rx, ry, lw, rgba, dash } => .StrokeCircle { cx: cx + dx, cy: cy + dy, rx, ry, lw, rgba, dash },
+        .FillWedge { cx, cy, rad, a0, a1, rgba } => .FillWedge { cx: cx + dx, cy: cy + dy, rad, a0, a1, rgba },
+        .Text { x, y, w, text, size, mono, bold, align, rgba } => .Text { x: x + dx, y: y + dy, w, text: text.clone(), size, mono, bold, align, rgba },
+    }
+}
+
+priv fn render_states(lines: Vec<str>, dark: bool, depth: u64) -> Option<MermaidRender> {
+    if depth > 16u64 { return .None }
     let p = diagram_palette(dark)
     let nodes: Vec<StNode> = Vec.new<StNode>()
     let map: Map<str, u64> = Map.new<str, u64>()
     let edges: Vec<FcEdge> = Vec.new<FcEdge>()
     let horizontal = false
-    let cur_comp: Option<str> = .None
-    let comp_children: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
-
+    let children = Map.new<str, MermaidRender>()
+    let skip_until = 0u64
     for li in 1u64..lines.len() {
+        if li < skip_until { continue }
         let line = lines[li].trim()
         let low = ascii_lower_str(line)
         if low.starts_with("direction lr") || low.starts_with("direction rl") { horizontal = true; continue }
         if low.starts_with("direction ") || low.starts_with("note ") { continue }
-        if line == "}" {
-            cur_comp = .None
-            continue
-        }
         if low.starts_with("state ") {
             if line.ends_with("{") {
                 let nm = line[6u64..line.len() - 1u64].trim()
-                if !nm.is_empty() {
-                    let _ = st_upsert(mut nodes, mut map, nm, 0u8)
-                    cur_comp = .Some(nm.clone())
-                    if !comp_children.contains(nm) {
-                        comp_children.insert(nm, Vec.new<str>())
-                    }
+                if nm.is_empty() { return .None }
+                let alias = find_substr(nm, " as ")
+                let id = if alias < nm.len() { nm[alias + 4u64..nm.len()].trim() } else { nm.clone() }
+                let idx = st_upsert(mut nodes, mut map, id, 0u8)
+                if alias < nm.len() { nodes[idx].label = clean_label(nm[0u64..alias].trim()) }
+                let inner: Vec<str> = ["stateDiagram-v2"]
+                let level = 1u64
+                for j in (li + 1u64)..lines.len() {
+                    let part = lines[j].trim()
+                    if part.ends_with("{") { level = level + 1u64 }
+                    if part == "}" { level = level - 1u64 }
+                    if level == 0u64 { skip_until = j + 1u64; break }
+                    inner.push(part)
+                }
+                if level != 0u64 { return .None }
+                if render_states(inner, dark, depth + 1u64) is .Some(child) {
+                    children.insert(id.clone(), move child)
                 }
                 continue
             }
@@ -1304,25 +1391,9 @@ priv fn render_state_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRende
             let rhs = if colon < rhs_all.len() { rhs_all[0u64..colon].trim() } else { rhs_all.clone() }
             let lbl = if colon < rhs_all.len() { clean_label(rhs_all[colon + 1u64..rhs_all.len()].trim()) } else { "" }
             if !lhs.is_empty() && !rhs.is_empty() {
-                if cur_comp is .Some(comp_nm) {
-                    // Record child state names inside the composite state so outer diagram stays crisp & accurate!
-                    if lhs != "[*]" && comp_children.remove(comp_nm) is .Some(ch) {
-                        let dup = false
-                        for x in ch { if x == lhs { dup = true; break } }
-                        if !dup { ch.push(lhs.clone()) }
-                        comp_children.insert(comp_nm.clone(), move ch)
-                    }
-                    if rhs != "[*]" && comp_children.remove(comp_nm) is .Some(ch2) {
-                        let dup = false
-                        for x in ch2 { if x == rhs { dup = true; break } }
-                        if !dup { ch2.push(rhs.clone()) }
-                        comp_children.insert(comp_nm.clone(), move ch2)
-                    }
-                } else {
                     let u = if lhs == "[*]" { st_upsert(mut nodes, mut map, lhs, 1u8) } else { st_upsert(mut nodes, mut map, lhs, 0u8) }
                     let v = if rhs == "[*]" { st_upsert(mut nodes, mut map, rhs, 2u8) } else { st_upsert(mut nodes, mut map, rhs, 0u8) }
                     edges.push(FcEdge { from: u, to: v, label: lbl, dashed: false })
-                }
             }
             continue
         }
@@ -1334,21 +1405,6 @@ priv fn render_state_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRende
                 let idx = st_upsert(mut nodes, mut map, id, 0u8)
                 nodes[idx].label = "${id}: ${desc}"
             }
-        }
-    }
-
-    // Annotate composite states with their inner substates cleanly (e.g. "Procesando [Preparando → Empaquetado]")
-    for i in 0u64..nodes.len() {
-        if nodes[i].kind == 0u8 && comp_children.get_view(nodes[i].id) is .Some(ch) && !ch.is_empty() {
-            let sub = std.bytes.Bytes.new()
-            sub.push_str(nodes[i].label)
-            sub.push_str(" (")
-            for ci in 0u64..ch.len() {
-                if ci > 0u64 { sub.push_str(" → ") }
-                sub.push_str(ch[ci])
-            }
-            sub.push_byte(')')
-            nodes[i].label = std.bytes.Bytes.into_str(move sub) ?? nodes[i].label.clone()
         }
     }
 
@@ -1398,6 +1454,10 @@ priv fn render_state_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRende
             let w = est_text_w(nodes[i].label, 13.0) + 30.0
             nodes[i].w = if w > 88.0 { w } else { 88.0 }
             nodes[i].h = 36.0
+            if children.get_view(nodes[i].id) is .Some(child) {
+                if child.width > nodes[i].w { nodes[i].w = child.width }
+                nodes[i].h = child.height + 36.0
+            }
         }
     }
 
@@ -1505,6 +1565,12 @@ priv fn render_state_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRende
             cmds.push(.FillRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r: 10.0, rgba: p.surface })
             cmds.push(.StrokeRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r: 10.0, lw: 1.5, rgba: p.accent })
             cmds.push(.Text { x: nd.x + 8.0, y: nd.y + 9.0, w: nd.w - 16.0, text: nd.label.clone(), size: 13.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+            if children.get_view(nd.id) is .Some(child) {
+                cmds.push(.Line { x0: nd.x, y0: nd.y + 36.0, x1: nd.x + nd.w, y1: nd.y + 36.0, lw: 1.0, rgba: p.border, dash: 0.0 })
+                for cmd in child.cmds {
+                    cmds.push(translated(cmd, nd.x + (nd.w - child.width) * 0.5, nd.y + 36.0))
+                }
+            }
         }
     }
 
@@ -2553,6 +2619,9 @@ pub fn render_mermaid_any(src: str, dark: bool) -> Option<MermaidRender> {
     if lines.is_empty() { return .None }
     let head = ascii_lower_str(lines[0u64])
 
+    if head.starts_with("sankey") { return render_sankey(lines, dark) }
+    if head.starts_with("xychart") { return render_xy(lines, dark) }
+    if head.starts_with("c4") { return render_c4(lines, dark) }
     if head.starts_with("sequencediagram") { return render_sequence_diagram(lines, dark) }
     if head.starts_with("classdiagram") { return render_class_diagram(lines, dark) }
     if head.starts_with("statediagram") { return render_state_diagram(lines, dark) }
@@ -2566,6 +2635,9 @@ pub fn render_mermaid_any(src: str, dark: bool) -> Option<MermaidRender> {
     if head.starts_with("quadrantchart") { return render_quadrant_diagram(lines, dark) }
 
     if head.starts_with("flowchart") || head.starts_with("graph") {
+        if src.contains("classDef ") || src.contains("style ") {
+            if render_flowchart_fallback(src, dark) is .Some(styled) { return .Some(move styled) }
+        }
         // 1. Try Blood's built-in Sugiyama flowchart engine after preprocessing `;`, `%%{init}%%`, `style`
         let norm = preprocess_flowchart(src)
         let built_in: Option<mermaid.Scene> = try {
@@ -2583,4 +2655,213 @@ pub fn render_mermaid_any(src: str, dark: bool) -> Option<MermaidRender> {
     }
 
     .None
+}
+
+priv fn chart_label(mut cmds: Vec<DiagramCmd>, x: f64, y: f64, w: f64, text: str, ink: u32) {
+    cmds.push(.Text { x, y, w, text: clean_label(text), size: 13.0, mono: false, bold: false, align: 1u8, rgba: ink })
+}
+
+priv fn render_xy(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let cmds = Vec.new<DiagramCmd>()
+    let series = Vec.new<(bool, Vec<f64>)>()
+    let labels = Vec.new<str>()
+    let lo = 0.0
+    let hi = 0.0
+    let count = 0u64
+    for line in lines {
+        let low = ascii_lower_str(line)
+        if low.starts_with("title ") { chart_label(mut cmds, 40.0, 8.0, 560.0, line[6u64..line.len()].trim(), p.fg) }
+        let start = find_substr(line, "[")
+        let end = find_substr(line, "]")
+        if start >= end || end >= line.len() { continue }
+        let list = split_outside_quotes(line[start + 1u64..end].clone(), ',')
+        if low.starts_with("x-axis") { labels = move list; continue }
+        if !low.starts_with("bar") && !low.starts_with("line") { continue }
+        let values = Vec.new<f64>()
+        for item in list {
+            let .Some(value) = parse_f64_simple(item.trim()) else { return .None }
+            if value > hi { hi = value }
+            if value < lo { lo = value }
+            values.push(value)
+        }
+        if values.len() > count { count = values.len() }
+        series.push((low.starts_with("bar"), move values))
+    }
+    if count == 0u64 { return .None }
+    if hi == lo { hi = lo + 1.0 }
+    let scale = 250.0 / (hi - lo)
+    let zero = 40.0 + hi * scale
+    let step = 550.0 / count.to_f64()
+    for i in 0u64..6u64 {
+        let y = 40.0 + i.to_f64() * 50.0
+        let value = hi - i.to_f64() * (hi - lo) / 5.0
+        chart_label(mut cmds, 0.0, y - 8.0, 64.0, "${value}", p.muted)
+        cmds.push(.Line { x0: 68.0, y0: y, x1: 618.0, y1: y, lw: 1.0, rgba: p.border, dash: 0.0 })
+    }
+    for i in 0u64..count {
+        let label = if i < labels.len() { labels[i].trim() } else { "${i}" }
+        chart_label(mut cmds, 68.0 + i.to_f64() * step, 296.0, step, label, p.fg)
+    }
+    for k in 0u64..series.len() {
+        let ink = p.palette[k % 8u64]
+        let prev = zero
+        for i in 0u64..series[k].1.len() {
+            let x = 68.0 + (i.to_f64() + 0.5) * step
+            let y = zero - series[k].1[i] * scale
+            if series[k].0 {
+                cmds.push(.FillRect { x: x - step * 0.32, y: if y < zero { y } else { zero }, w: step * 0.64, h: if y < zero { zero - y } else { y - zero }, r: 2.0, rgba: ink })
+            } else {
+                if i > 0u64 { cmds.push(.Line { x0: x - step, y0: prev, x1: x, y1: y, lw: 2.5, rgba: ink, dash: 0.0 }) }
+                cmds.push(.FillCircle { cx: x, cy: y, rx: 3.0, ry: 3.0, rgba: ink })
+            }
+            prev = y
+        }
+    }
+    .Some(MermaidRender { width: 640.0, height: 330.0, cmds })
+}
+
+priv fn render_c4(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let graph = std.bytes.Bytes.new()
+    graph.push_str("flowchart TB\n")
+    for line in lines {
+        let start = find_substr(line, "(")
+        if start >= line.len() || !line.ends_with(")") { continue }
+        let kind = ascii_lower_str(line[0u64..start].trim())
+        let fields = split_outside_quotes(line[start + 1u64..line.len() - 1u64].clone(), ',')
+        if fields.len() < 2u64 { continue }
+        let id = fields[0u64].trim()
+        let name = clean_label(fields[1u64].trim())
+        if kind.starts_with("rel") && fields.len() >= 3u64 {
+            let label = clean_label(fields[2u64].trim())
+            graph.push_str("${id} -->|${label}| ${name}\n")
+        } else if kind.starts_with("person") {
+            graph.push_str("${id}(${name})\n")
+        } else if kind.starts_with("system") || kind.starts_with("container") || kind.starts_with("component") {
+            graph.push_str("${id}[${name}]\n")
+        }
+    }
+    render_flowchart_fallback(std.bytes.Bytes.into_str(move graph) ?? "", dark)
+}
+
+priv struct FlowStation {
+    name: str
+    incoming: f64
+    outgoing: f64
+    rank: u64
+    y: f64
+    used_in: f64
+    used_out: f64
+}
+
+priv fn station_index(mut nodes: Vec<FlowStation>, name: str) -> u64 {
+    for i in 0u64..nodes.len() { if nodes[i].name == name { return i } }
+    nodes.push(FlowStation { name: name.clone(), incoming: 0.0, outgoing: 0.0, rank: 0u64, y: 0.0, used_in: 0.0, used_out: 0.0 })
+    nodes.len() - 1u64
+}
+
+priv fn render_sankey(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let nodes = Vec.new<FlowStation>()
+    let edges = Vec.new<(u64, u64, f64)>()
+    for i in 1u64..lines.len() {
+        let fields = split_outside_quotes(lines[i], ',')
+        if fields.len() != 3u64 { return .None }
+        let .Some(value) = parse_f64_simple(fields[2u64].trim()) else { return .None }
+        if value <= 0.0 { return .None }
+        let a = station_index(mut nodes, clean_label(fields[0u64].trim()))
+        let b = station_index(mut nodes, clean_label(fields[1u64].trim()))
+        nodes[a].outgoing = nodes[a].outgoing + value
+        nodes[b].incoming = nodes[b].incoming + value
+        edges.push((a, b, value))
+    }
+    if edges.is_empty() { return .None }
+    let last = 0u64
+    for _ in 0u64..nodes.len() {
+        let changed = false
+        for edge in edges {
+            let rank = nodes[edge.0].rank + 1u64
+            if rank > nodes[edge.1].rank {
+                if rank >= nodes.len() { return .None }
+                nodes[edge.1].rank = rank
+                if rank > last { last = rank }
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let totals = Vec.new<f64>()
+    for _ in 0u64..nodes.len() { totals.push(0.0) }
+    let largest = 0.0
+    for node in nodes {
+        let size = if node.incoming > node.outgoing { node.incoming } else { node.outgoing }
+        totals[node.rank] = totals[node.rank] + size
+        if totals[node.rank] > largest { largest = totals[node.rank] }
+    }
+    let scale = 240.0 / largest
+    for y in mut totals { y = 32.0 }
+    let p = diagram_palette(dark)
+    let cmds = Vec.new<DiagramCmd>()
+    let height = 0.0
+    for i in 0u64..nodes.len() {
+        let rank = nodes[i].rank
+        let size = if nodes[i].incoming > nodes[i].outgoing { nodes[i].incoming } else { nodes[i].outgoing }
+        let x = 80.0 + rank.to_f64() * 248.0
+        let y = totals[rank]
+        nodes[i].y = y
+        totals[rank] = y + size * scale + 42.0
+        if totals[rank] > height { height = totals[rank] }
+        chart_label(mut cmds, x - 74.0, y - 21.0, 160.0, nodes[i].name, p.fg)
+        cmds.push(.FillRect { x, y, w: 12.0, h: size * scale, r: 1.0, rgba: p.palette[i % 8u64] })
+    }
+    for edge in edges {
+        let a = edge.0
+        let b = edge.1
+        let lw = edge.2 * scale
+        let x0 = 92.0 + nodes[a].rank.to_f64() * 248.0
+        let x1 = 80.0 + nodes[b].rank.to_f64() * 248.0
+        let y0 = nodes[a].y + nodes[a].used_out + lw * 0.5
+        let y1 = nodes[b].y + nodes[b].used_in + lw * 0.5
+        nodes[a].used_out = nodes[a].used_out + lw
+        nodes[b].used_in = nodes[b].used_in + lw
+        let rgba = with_alpha(p.palette[a % 8u64], 0x88u32)
+        let mid = (x0 + x1) * 0.5
+        let center = (y0 + y1) * 0.5
+        cmds.push(.QuadBezier { x0, y0, cx: (x0 + mid) * 0.5, cy: y0, x1: mid, y1: center, lw, rgba, dash: 0.0 })
+        cmds.push(.QuadBezier { x0: mid, y0: center, cx: (x1 + mid) * 0.5, cy: y1, x1, y1, lw, rgba, dash: 0.0 })
+    }
+    .Some(MermaidRender { width: 172.0 + last.to_f64() * 248.0, height, cmds })
+}
+
+priv fn flow_color(raw: str) -> Option<u32> {
+    let bytes: [u8] = raw
+    if !raw.starts_with("#") || (bytes.len() != 4u64 && bytes.len() != 7u64) { return .None }
+    let color = 0u32
+    for i in 1u64..bytes.len() {
+        let .Some(v) = hex_val(bytes[i]) else { return .None }
+        color = if bytes.len() == 4u64 { color * 256u32 + v.to_u32() * 17u32 } else { color * 16u32 + v.to_u32() }
+    }
+    .Some(color * 256u32 + 255u32)
+}
+
+priv fn flow_styles(statements: Vec<str>) -> Map<str, str> {
+    let classes = Map.new<str, str>()
+    let styles = Map.new<str, str>()
+    for statement in statements {
+        if !ascii_lower_str(statement).starts_with("classdef ") { continue }
+        let rest = statement[9u64..statement.len()].trim()
+        let space = find_substr(rest, " ")
+        if space < rest.len() { classes.insert(rest[0u64..space].clone(), rest[space..rest.len()].trim()) }
+    }
+    for statement in statements {
+        let low = ascii_lower_str(statement)
+        if !low.starts_with("class ") && !low.starts_with("style ") { continue }
+        let rest = statement[6u64..statement.len()].trim()
+        let space = find_substr(rest, " ")
+        if space == rest.len() { continue }
+        let spec = rest[space..rest.len()].trim()
+        let style = if low.starts_with("style ") { spec.clone() } else if classes.get_view(spec) is .Some(css) { css.to_owned() } else { "" }
+        let ids = rest[0u64..space].clone()
+        for id in ids.split(",") { styles.insert(id.trim(), style.clone()) }
+    }
+    styles
 }

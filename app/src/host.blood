@@ -65,6 +65,7 @@ extern service HostFfi {
     fn ev_text(h: u64, mut dst: [u8]) -> u64 = "md_host_ev_text"
 
     fn begin_frame(h: u64, bg_rgba: u32) -> u64 = "md_host_begin_frame"
+    fn input_area(h: u64, x: f64, y: f64, height: f64) -> () = "md_host_input_area"
     fn end_frame(h: u64) -> () = "md_host_end_frame"
     fn save_png(h: u64, path: [u8]) -> u64 = "md_host_save_png"
     fn clip_push(h: u64, x: f64, y: f64, w: f64, hp: f64) -> () = "md_host_clip_push"
@@ -79,6 +80,7 @@ extern service HostFfi {
     fn stroke_circle(h: u64, cx: f64, cy: f64, rx: f64, ry: f64, lw: f64, rgba: u32, dash: f64) -> () = "md_host_stroke_circle"
     fn fill_wedge(h: u64, cx: f64, cy: f64, rad: f64, a0: f64, a1: f64, rgba: u32) -> () = "md_host_fill_wedge"
 
+    fn decode_extra(h: u64, first: u64, bytes: [u8], mut delays: [u8]) -> u64 = "md_host_decode_extra"
     fn image_upload(h: u64, id: u64, rgba: [u8], w: u64, hp: u64) -> u64 = "md_host_image_upload"
     fn image_draw(h: u64, id: u64, x: f64, y: f64, w: f64, hp: f64) -> () = "md_host_image_draw"
     fn image_free(h: u64, id: u64) -> () = "md_host_image_free"
@@ -107,6 +109,7 @@ extern service HostFfi {
     fn dialog_open(h: u64, start_dir: [u8]) -> () = "md_host_dialog_open"
     fn dialog_save(h: u64, start_dir: [u8], default_name: [u8]) -> () = "md_host_dialog_save"
     fn fetch_url_async(h: u64, url: [u8]) -> u64 = "md_host_fetch_url_async"
+    fn take_download(h: u64, url: [u8], id: u64) -> u64 = "md_host_take_download"
     fn fetch_poll(h: u64, url: [u8], mut dst: [u8]) -> u64 = "md_host_fetch_poll"
     fn list_fonts(mut dst: [u8]) -> u64 = "md_host_list_fonts"
     fn file_stat(path: [u8], mut out_info: [u64]) -> u64 = "md_host_file_stat"

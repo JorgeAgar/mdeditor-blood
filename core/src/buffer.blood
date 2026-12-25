@@ -138,14 +138,22 @@ pub fn Buffer.clamp_boundary(buf: Buffer, offset: u64) -> u64 {
 pub fn Buffer.prev_char(buf: Buffer, offset: u64) -> u64 {
     let pos = buf.clamp_boundary(offset)
     if pos == 0u64 { return 0u64 }
-    std.text.char_start_before(buf.text, pos)
+    let prev = std.text.char_start_before(buf.text, pos)
+    while prev > 0u64 && !cluster_break(buf.text, prev) {
+        prev = std.text.char_start_before(buf.text, prev)
+    }
+    prev
 }
 
 pub fn Buffer.next_char(buf: Buffer, offset: u64) -> u64 {
     let pos = buf.clamp_boundary(offset)
     if pos >= buf.text.len() { return buf.text.len() }
     let dec = std.text.decode_char(buf.text, pos)
-    pos + dec.len
+    let next = pos + dec.len
+    while next < buf.text.len() && !cluster_break(buf.text, next) {
+        next = next + std.text.decode_char(buf.text, next).len
+    }
+    next
 }
 
 priv fn is_buf_word_cp(cp: u32) -> bool {
@@ -466,4 +474,52 @@ pub fn Buffer.redo(mut buf: Buffer) -> Option<u64> {
     let caret = op.caret_after
     buf.undo_stack.push(EditOp { coalescable: false, ..op })
     .Some(buf.clamp_boundary(caret))
+}
+
+// UAX #29 extended grapheme boundaries. Look behind only for contextual rules.
+priv fn grapheme_at(s: str, p: u64) -> u32 {
+    let cp = std.text.decode_char(s, p).c + 0u32
+    if cp >= 32u32 && cp < 127u32 { return 0u32 }
+    cluster_properties(cp)
+}
+
+pub fn cluster_break(s: str, p: u64) -> bool {
+    let i = std.text.char_start_before(s, p)
+    let left = grapheme_at(s, i)
+    let right = grapheme_at(s, p)
+    let a = left & 31u32
+    let b = right & 31u32
+    if a == 2u32 && b == 5u32 { return false }
+    if a == 1u32 || a == 2u32 || a == 5u32 || b == 1u32 || b == 2u32 || b == 5u32 { return true }
+    if a == 4u32 && (b == 4u32 || b == 9u32 || b == 6u32 || b == 7u32) { return false }
+    if (a == 6u32 || a == 9u32) && (b == 9u32 || b == 8u32) { return false }
+    if (a == 7u32 || a == 8u32) && b == 8u32 { return false }
+    if b == 3u32 || b == 17u32 || b == 10u32 || a == 11u32 { return false }
+    if (right >> 6u32) == 1u32 {
+        let j = p
+        let linker = false
+        while j > 0u64 {
+            j = std.text.char_start_before(s, j)
+            let k = grapheme_at(s, j) >> 6u32
+            if k == 3u32 { linker = true }
+            else if k != 2u32 { return !(linker && k == 1u32) }
+        }
+    }
+    if a == 17u32 && (right & 32u32) != 0u32 {
+        while i > 0u64 {
+            i = std.text.char_start_before(s, i)
+            let k = grapheme_at(s, i)
+            if (k & 31u32) != 3u32 { return (k & 32u32) == 0u32 }
+        }
+    }
+    if a == 12u32 && b == 12u32 {
+        let even = false
+        while i > 0u64 {
+            i = std.text.char_start_before(s, i)
+            if (grapheme_at(s, i) & 31u32) != 12u32 { break }
+            even = !even
+        }
+        return even
+    }
+    true
 }

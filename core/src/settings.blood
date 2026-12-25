@@ -145,12 +145,8 @@ pub fn all_keybind_defaults() -> Vec<str> {
 /// Validate a candidate keybind override. Returns `.Some(error_message)` if invalid/conflicting.
 pub fn validate_keybind(prefs: Preferences, default_key: str, candidate: str) -> Option<str> {
     let norm = ascii_lower_str(candidate)
-    if norm.is_empty() { return .None }
-    // Reserved core editing shortcuts cannot be stolen
-    if norm == "ctrl-c" || norm == "ctrl-x" || norm == "ctrl-v" || norm == "ctrl-a"
-        || norm == "ctrl-z" || norm == "ctrl-y" || norm == "ctrl-shift-z"
-        || norm == "ctrl-b" || norm == "ctrl-i" {
-        return .Some("${format_stroke_label(norm)} is reserved for text editing.")
+    if !allowed_binding(default_key, norm) {
+        return .Some("Use a modifier or function key. Editing shortcuts are reserved.")
     }
     if prefs.vim_mode && norm == "ctrl-r" {
         return .Some("Ctrl+R is reserved for redo in Vim mode.")
@@ -216,11 +212,30 @@ pub fn Preferences.from_json(json_str: str) -> Preferences {
 
     let kb_cur: Option<std.json.Cursor> = try { .Some(cur.field("keybinds")?) } catch { _ => .None }
     if kb_cur is .Some(kc) {
-        for k in all_keybind_defaults() {
+        let defaults = all_keybind_defaults()
+        let seen = Set.new<str>()
+        for k in defaults {
             let val: Option<str> = try { .Some(kc.field(k)?.as_str()?) } catch { _ => .None }
-            if val is .Some(v) {
-                p.keybinds.insert(k.clone(), ascii_lower_str(v.trim()))
+            let stroke = if val is .Some(v) && allowed_binding(k, v) { v.clone() } else { k.clone() }
+            let vim_page = k == "ctrl-j" || k == "ctrl-k"
+            // Older files may already assign a newly introduced tab or zoom shortcut.
+            if stroke == k && (k == "ctrl-+" || k == "ctrl--" || k == "ctrl-=" || (k.len() == 6u64 && "0123456789".contains(k[5u64..6u64].clone()))) {
+                for _ in 0u64..defaults.len() {
+                    if !seen.contains(stroke) { break }
+                    for original in defaults {
+                        if p.keybinds.get_view(original) is .Some(binding) && binding.to_owned() == stroke {
+                            stroke = original.clone()
+                            break
+                        }
+                    }
+                }
             }
+            if seen.contains(stroke) {
+                if vim_page { stroke = "" }
+                else { p.keybinds.clear(); break }
+            }
+            let _ = seen.insert(stroke.clone())
+            if stroke != k { p.keybinds.insert(k.clone(), move stroke) }
         }
     }
     p
@@ -276,4 +291,34 @@ pub fn Preferences.to_json(p: Preferences) -> str {
     }
     out.push_str("\n}\n")
     std.bytes.Bytes.into_str(move out) ?? "{}\n"
+}
+
+priv fn allowed_binding(id: str, stroke: str) -> bool {
+    if stroke.is_empty() || stroke != ascii_lower_str(stroke) { return false }
+    for ch in stroke.chars() { if ch <= 32u32 { return false } }
+    let page = id == "ctrl-j" || id == "ctrl-k"
+    if page && stroke == "ctrl-k" { return true }
+    if page && (stroke == "ctrl-r" || stroke == "ctrl-d" || stroke == "ctrl-u" || stroke == "ctrl-f" || stroke == "ctrl-[") { return false }
+    let key = stroke.clone()
+    let control = false
+    let alt = false
+    for prefix in ["ctrl-", "platform-", "shift-", "alt-"] {
+        if key.starts_with(prefix) {
+            if prefix == "alt-" { alt = true }
+            if prefix == "ctrl-" || prefix == "platform-" { control = true }
+            key = key[prefix.len()..key.len()].clone()
+        }
+    }
+    if key.is_empty() || (key.contains("-") && key != "-") { return false }
+    if !control && !alt {
+        for n in 1u64..25u64 { if key == "f${n}" { return true } }
+        return false
+    }
+    if key == "escape" || key == "control" || key == "ctrl" || key == "shift" || key == "alt" || key == "platform" || key == "function" || key.ends_with("_l") || key.ends_with("_r") { return false }
+    if control && !alt {
+        for reserved in ["a", "b", "c", "i", "k", "v", "x", "y", "z", "left", "right", "home", "end", "backspace", "delete"] {
+            if key == reserved { return false }
+        }
+    }
+    true
 }

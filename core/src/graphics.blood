@@ -36,7 +36,10 @@ pub fn decode_image_bytes(bytes: [u8], is_svg: bool) -> Option<DecodedImage> {
         let gif_res: Option<DecodedImage> = try {
             let reader = image.gif_open(bytes, image.Caps.default())?
             let frames: Vec<DecodedFrame> = Vec.new<DecodedFrame>()
-            let max_frames: u64 = 120u64
+            // Bound by decoded storage and native handles, allowing longer small animations.
+            let pixels = reader.frame.w.to_u64() * reader.frame.h.to_u64()
+            let by_size = if pixels > 0u64 { 67108864u64 / pixels } else { 1u64 }
+            let max_frames = if by_size > 512u64 { 512u64 } else { by_size }
             while frames.len() < max_frames {
                 if image.gif_next(bytes, mut reader)? is .Some(fr) {
                     let delay = if fr.delay_ms == 0u32 { 100u32 } else { fr.delay_ms }
@@ -128,7 +131,13 @@ priv fn normalize_display_latex(tex: str) -> str {
 
 /// Layout a display LaTeX formula using Blood's pure `math.tex` typesetter.
 pub fn layout_display_math(tex: str, font_size: f32) -> Option<math.tex.MathBox> {
+    // Let the typesetter keep supported font and operator commands intact.
+    let native: Option<math.tex.MathBox> = try {
+        .Some(math.tex.typeset(tex, math.tex.LayoutOptions.display(font_size))?)
+    } catch { _ => .None }
+    if native.is_some() { return move native }
     let norm = normalize_display_latex(tex)
+    if norm == tex { return .None }
     try {
         .Some(math.tex.typeset(norm, math.tex.LayoutOptions.display(font_size))?)
     } catch {

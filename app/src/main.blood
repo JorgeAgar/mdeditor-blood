@@ -80,11 +80,21 @@ pub fn main() -> u8 {
                     let norm = host_realpath_str(p)
                     let st = host_stat(norm)
                     if st.exists && st.is_dir { continue }
+                    let duplicate = false
+                    for i in 0u64..tabs.items.len() {
+                        if tabs.items[i].path == .Some(norm.clone()) {
+                            tabs.active = i
+                            duplicate = true
+                            break
+                        }
+                    }
+                    if duplicate { continue }
                     let tab = load_tab_from_path(next_id, norm)
                     next_id = next_id + 1u64
                     let _ = tabs.push(move tab)
                 }
 
+                if !tabs.items.is_empty() { cwd = tabs.items[tabs.active].base_dir.clone() }
                 let init_title = if tabs.items.len() > 0u64 {
                     "${tabs.items[tabs.active].title} — mdeditor"
                 } else {
@@ -116,7 +126,7 @@ pub fn main() -> u8 {
                     text_hits: Vec.with_capacity<TextHit>(64u64),
                     yank: "",
                     last_open_dir: cwd,
-                    tab_scroll_x: 0.0,
+                    tab_scroll_x: 0.0, manually_scrolled_tab: .None,
                     hover_x: -1.0,
                     hover_y: -1.0,
                     hover_tab: .None,

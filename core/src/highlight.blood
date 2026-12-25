@@ -614,6 +614,12 @@ priv fn hl_generic(code: str, l: LangDef, mut out: Vec<Highlight>) {
             i = end
             continue
         }
+        if l.rust_like && i == 0u64 && starts_at(b, i, b"#!") && !starts_at(b, i, b"#![") {
+            let end = line_end(b, i)
+            push_hl(mut out, i, end, .Comment)
+            i = end
+            continue
+        }
         // Rust attributes #[...] / #![...]
         if l.rust_like && c == '#' && i + 1u64 < n && (b[i + 1u64] == '[' || (b[i + 1u64] == '!' && i + 2u64 < n && b[i + 2u64] == '[')) {
             let j = i + 1u64
@@ -662,9 +668,10 @@ priv fn hl_generic(code: str, l: LangDef, mut out: Vec<Highlight>) {
                 i = end
                 continue
             }
-            if i + 2u64 < n && b[i + 2u64] == '\'' {
-                push_hl(mut out, i, i + 3u64, .String)
-                i = i + 3u64
+            let close = if i + 1u64 < n { i + 1u64 + std.text.decode_char(code, i + 1u64).len } else { n }
+            if close < n && b[close] == '\'' {
+                push_hl(mut out, i, close + 1u64, .String)
+                i = close + 1u64
                 continue
             }
             if i + 1u64 < n && is_ident_start(b[i + 1u64]) {
@@ -722,8 +729,14 @@ priv fn hl_generic(code: str, l: LangDef, mut out: Vec<Highlight>) {
             let j = i + 1u64
             while j < n && (is_ident(b[j]) || (l.css && b[j] == '-')) { j = j + 1u64 }
             let word = b[i..j]
-            // Rust raw string r#"..."#
-            if l.rust_like && j - i == 1u64 && (c == 'r' || c == 'b') && j < n && (b[j] == '"' || b[j] == '#') {
+            if l.rust_like && j == i + 1u64 && (c == 'b' || c == 'c') && j < n && (b[j] == '"' || (c == 'b' && b[j] == '\'')) {
+                let end = string_end(b, j, b[j], true)
+                push_hl(mut out, i, end, .String)
+                i = end
+                continue
+            }
+            // Rust raw string, raw byte string or raw C string.
+            if l.rust_like && ((j == i + 1u64 && c == 'r') || (j == i + 2u64 && (c == 'b' || c == 'c') && b[i + 1u64] == 'r')) && j < n && (b[j] == '"' || b[j] == '#') {
                 let hashes: u64 = 0u64
                 let k = j
                 while k < n && b[k] == '#' { hashes = hashes + 1u64; k = k + 1u64 }

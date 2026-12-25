@@ -136,7 +136,7 @@ priv fn block_has_heading(blk: Block, target_slug: str) -> bool {
 
 pub fn heading_place(doc: Document, slug: str) -> Option<Place> {
     if slug.is_empty() { return .None }
-    let want = ascii_lower_str(slug)
+    let want = slugify(slug)
     for bi in 0u64..doc.blocks.len() {
         match doc.blocks[bi] {
             .Heading { slug: hs, .. } => {
@@ -175,7 +175,7 @@ pub fn heading_place(doc: Document, slug: str) -> Option<Place> {
 
 priv fn block_has_footnote(blk: Block, want: str) -> bool {
     match blk {
-        .Footnote { label, .. } => ascii_lower_str(label) == want,
+        .Footnote { label, .. } => folded_label(label) == want,
         .Quote { blocks, .. } => {
             for b in blocks { if block_has_footnote(b, want) { return true } }
             false
@@ -192,11 +192,11 @@ priv fn block_has_footnote(blk: Block, want: str) -> bool {
 
 pub fn footnote_place(doc: Document, label: str) -> Option<Place> {
     if label.is_empty() { return .None }
-    let want = ascii_lower_str(label)
+    let want = folded_label(label)
     for bi in 0u64..doc.blocks.len() {
         match doc.blocks[bi] {
             .Footnote { label: fl, .. } => {
-                if ascii_lower_str(fl) == want {
+                if folded_label(fl) == want {
                     return .Some(Place { block: bi, child: .None })
                 }
             }

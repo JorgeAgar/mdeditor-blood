@@ -366,3 +366,151 @@ test "inline math protects underscores and asterisks from markdown emphasis" {
         _ => assert false,
     }
 }
+
+test "grapheme boundaries for caret deletion and Vim" {
+    for cluster in ["é", "🇨🇴", "👩🏽‍💻", "क्ष", "한", "\r\n"] {
+        let b = Buffer.from_text("a${cluster}z")
+        assert b.next_char(1u64) == 1u64 + cluster.len()
+        assert b.prev_char(1u64 + cluster.len()) == 1u64
+    }
+}
+
+test "heading slugs and footnote source order" {
+    assert slugify("Été — 東京🚀") == "été--東京"
+    let d = parse_editor("A[^n]\n\n[^n]: note\n\nAfter")
+    assert d.blocks[1u64] is .Footnote { .. }
+    assert d.starts[1u64] < d.starts[2u64]
+}
+
+test "preview selection is local to the chosen source block" {
+    let text = "same\n\n**same** text"
+    let doc = parse_editor(text)
+    let key = SelKey { path: [1u64] }
+    assert rendered_offset(doc, text, SelPos { key: key.clone(), offset: 0u64 }, false) == .Some(8u64)
+    assert rendered_offset(doc, text, SelPos { key, offset: 4u64 }, true) == .Some(12u64)
+}
+
+test "shortcut migration preserves old overrides and prevents editing conflicts" {
+    let p = Preferences.from_json("{\"keybinds\":{\"ctrl-e\":\"ctrl-2\",\"ctrl-n\":\"ctrl-e\",\"ctrl-s\":\"ctrl-j\"}}")
+    assert p.effective_binding("ctrl-2") == "ctrl-n"
+    assert p.effective_binding("ctrl-j") == ""
+    for bad in ["d", "shift-j", "ctrl-shift-left", "ctrl-alt", "ctrl-delete", "f25", "ctrl-d ctrl-e"] {
+        assert validate_keybind(p, "ctrl-o", bad).is_some()
+    }
+    assert validate_keybind(p, "ctrl-o", "f24").is_none()
+}
+
+test "additional Mermaid charts and sequence annotations" {
+    for chart in ["xychart-beta\n x-axis [Jan, Feb]\n bar [3, 7]\n line [4, 5]", "sankey-beta\nA,B,8\nB,C,3\nB,D,5", "C4Context\nPerson(user, \"Reader\")\nSystem(app, \"Editor\")\nRel(user, app, \"Uses\")"] {
+        let result = render_mermaid_any(chart, false)
+        assert result.is_some()
+        if result is .Some(scene) { assert scene.cmds.len() > 3u64 }
+    }
+    assert render_mermaid_any("sankey-beta\nA,B,1\nB,A,1", true).is_none()
+    let seq = render_mermaid_any("sequenceDiagram\nautonumber\nactor A\nA->>+B: hello\nB-->>-A: world", true)
+    let numbered = false
+    if seq is .Some(scene) {
+        for cmd in scene.cmds {
+            if cmd is .Text { text, .. } && text == "2. world" { numbered = true }
+        }
+    }
+    assert numbered
+}
+
+test "nested task edits its own marker and undoes exactly" {
+    let src = "- [ ] parent\n  - [ ] child\n"
+    let doc = parse_editor(src)
+    let b = Buffer.from_text(src)
+    if doc.blocks[0u64] is .List { items, .. } {
+        for block in items[0u64].blocks {
+            if block is .List { items: nested, .. } {
+                assert cmd_toggle_checkbox(mut b, nested[0u64].src_start)
+            }
+        }
+    }
+    assert b.text == "- [ ] parent\n  - [x] child\n"
+    assert b.undo().is_some()
+    assert b.text == src
+}
+
+test "flowchart class colors" {
+    let scene = render_mermaid_any("flowchart TB\nA[One] --> B[Two]\nclassDef custom fill:#dbeafe,stroke:#2563eb,color:#172554;\nclass A,B custom;", true)
+    let fills = 0u64
+    if scene is .Some(chart) {
+        for cmd in chart.cmds {
+            if cmd is .FillRect { rgba, .. } && rgba == 0xdbeafeffu32 { fills = fills + 1u64 }
+        }
+    }
+    assert fills == 2u64
+}
+
+test "closing fences respect marker length whitespace and suffixes" {
+    assert closes_fence("~~~~js", "  ~~~~ \t\r")
+    assert !closes_fence("~~~~js", "~~~")
+    assert !closes_fence("~~~~js", "~~~~x")
+    assert !closes_fence("~~~~js", "    ~~~~")
+    assert !closes_fence("~~~", "```")
+    assert closes_fence("```rust", "  ```` ")
+    let doc = parse_editor("~~~~js\r\nx\r\n~~~~\r\n# After")
+    assert doc.blocks.len() == 2u64
+    assert heading_place(parse_editor("# École 🚀"), "ÉCOLE-").is_some()
+}
+
+test "Vim follows visible words across formatting" {
+    assert visible_word("**one** two", 2u64, 0u64, false, "w") == .Some(8u64)
+    assert visible_word("**one** two", 8u64, 0u64, false, "b") == .Some(2u64)
+    assert visible_word("**one** two", 2u64, 0u64, true, "e") == .Some(4u64)
+}
+
+test "Vim visual deletion across cells preserves table structure and undo" {
+    let src = "| Name | Value |\n| :--- | ---: |\n| blue | green |"
+    let b = Buffer.from_text(src)
+    let sel = [ByteRange { start: 4u64, end: src.len() - 3u64 }]
+    let result = table_visual_edit(mut b, 0u64, src.len(), sel, 4u64, true)
+    assert result.is_some()
+    assert b.text == "| Na |  |\n| :--- | ---: |\n|  | n |"
+    assert b.undo().is_some()
+    assert b.text == src
+}
+
+test "Unicode footnote references share case folding with navigation" {
+    assert folded_label("Straße.É") == folded_label("STRASSE.é")
+    assert folded_label("Σ") == folded_label("ς")
+    assert folded_label("a/b") != folded_label("ab")
+    let doc = parse_editor("See [^STRASSE].\n\n[^Straße]: note")
+    assert footnote_place(doc, "strasse").is_some()
+    if doc.blocks[0u64] is .Paragraph { text } { assert text.links.len() == 1u64 }
+}
+
+test "nested code offsets skip quote and list prefixes" {
+    for src in ["> ```rust\n> one\n> two\n> ```", "- item\n\n  ```rust\n  one\n  two\n  ```"] {
+        let doc = parse_editor(src)
+        let b = Buffer.from_text(src)
+        let path: Vec<u64> = if src.starts_with(">") { [0u64, 0u64] } else { [0u64, 0u64, 1u64] }
+        let p = SelPos { key: SelKey { path }, offset: 4u64 }
+        let ix = nested_code_offset(doc, b, p) ?? 0u64
+        assert src[ix..ix + 3u64] == "two"
+        assert code_at(doc.blocks[0u64], ix).is_some()
+    }
+}
+
+test "compound state preserves child transitions and nested layout" {
+    let diagram = render_mermaid_any("stateDiagram-v2\n[*] --> Active\nstate Active {\n[*] --> Working\nWorking --> Done: finish\nDone --> [*]\n}\nActive --> [*]", false)
+    let labels = Set.new<str>()
+    if diagram is .Some(scene) {
+        for cmd in scene.cmds {
+            if cmd is .Text { text, .. } { labels.insert(text.clone()) }
+        }
+    }
+    assert labels.contains("Active")
+    assert labels.contains("Working")
+    assert labels.contains("Done")
+    assert labels.contains("finish")
+}
+
+test "inline TeX retains alphabet distinctions and nested symbols" {
+    assert latex_to_unicode("\\mathcal{BD}").text == "ℬ𝒟"
+    assert latex_to_unicode("\\boldsymbol{\\theta}").text == "𝛉"
+    assert latex_to_unicode("\\mathsf{T}").text == "𝖳"
+    assert latex_to_unicode("\\mathbf{B}").text == "𝐁"
+}

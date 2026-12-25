@@ -104,6 +104,7 @@ pub enum Callout {
 
 @derive(Eq, Hash, Show)
 pub struct ListItem {
+    pub src_start: u64
     pub checked: Option<bool>
     pub blocks: Vec<Block>
 }
@@ -113,7 +114,7 @@ pub enum Block {
     Heading { level: u8, text: RichText, slug: str }
     Paragraph { text: RichText }
     Images { images: Vec<Image> }
-    Code { lang: str, code: str, highlights: Vec<Highlight> }
+    Code { lang: str, code: str, highlights: Vec<Highlight>, start: u64, end: u64 }
     Quote { callout: Option<Callout>, blocks: Vec<Block> }
     List { start: Option<u64>, items: Vec<ListItem> }
     Table { aligns: Vec<Align>, header: Vec<RichText>, rows: Vec<Vec<RichText>> }
@@ -143,7 +144,13 @@ pub fn Document.empty() -> Document {
 /// GitHub-compatible heading slugifier.
 pub fn slugify(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
-    for c in text.chars() {
+    for raw in text.chars() {
+        let c = raw + 0u32
+        if c >= 128u32 {
+            let delta = slug_delta(c)
+            if delta == 0u32 { continue }
+            c = c + delta - 0x110000u32
+        }
         if c >= 65u32 && c <= 90u32 {
             out.push_byte((c + 32u32).to_u8())
         } else if (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 45u32 || c == 95u32 {
@@ -406,7 +413,7 @@ priv fn push_text_with_math_and_footnotes(
             let close = std.bytes.find_byte(b, i + 2u64, n, ']')
             if close < n && close > i + 2u64 {
                 let raw_label = s[i + 2u64..close]
-                let key = ascii_lower_bytes(raw_label)
+                let key = folded_label(raw_label)
                 if fn_labels.contains(key) {
                     if i > plain_start {
                         rt.push(s[plain_start..i], style, link)
@@ -780,7 +787,7 @@ priv fn extract_footnotes(src: [u8], base_offset: u64) -> (Vec<u8>, Vec<Footnote
                         break
                     }
                 }
-                let key = ascii_lower_bytes(label)
+                let key = folded_label(label)
                 labels.insert(move key)
                 defs.push(FootnoteDef {
                     label: move label,
@@ -891,7 +898,7 @@ priv fn close_item(mut stack: Vec<Container>) {
             let parent = stack.pop() ?? .List { start: .None, items: Vec.new<ListItem>(), child_starts: Vec.new<u64>(), src_start: 0u64 }
             match move parent {
                 .List { start, items, child_starts, src_start: ls } => {
-                    items.push(ListItem { checked, blocks: move blocks })
+                    items.push(ListItem { src_start, checked, blocks: move blocks })
                     child_starts.push(src_start)
                     stack.push(.List { start, items: move items, child_starts: move child_starts, src_start: ls })
                 }
@@ -1064,7 +1071,7 @@ priv fn process_md_batch(
                     push_block_to(mut stack, mut doc, .Mermaid { src: move clean_code }, abs_start, abs_end, Vec.new<u64>())
                 } else {
                     let hls = highlight(lang, clean_code)
-                    push_block_to(mut stack, mut doc, .Code { lang: move lang, code: move clean_code, highlights: move hls }, abs_start, abs_end, Vec.new<u64>())
+                    push_block_to(mut stack, mut doc, .Code { lang: move lang, code: move clean_code, highlights: move hls, start: abs_start, end: abs_end }, abs_start, abs_end, Vec.new<u64>())
                 }
             }
             .Raw { .. } => ()
@@ -1145,25 +1152,25 @@ priv fn parse_internal(src: str, editor_mode: bool, include_footnotes: bool) -> 
         }
     }
 
-    // Append parsed footnote blocks at document end (matching mdeditor-rs)
+    // Keep all four parallel arrays in source order.
     if fn_defs.len() > 0u64 {
-        let empty_labels: Set<str> = Set.new<str>()
         for def in move fn_defs {
             let sub_doc = Document.empty()
             let sub_stack: Vec<Container> = Vec.new<Container>()
-            let sub_slugs: Set<str> = Set.new<str>()
             let sub_raw: [u8] = def.body
             let sub_es = md.EventStream.new(.Gfm)
             sub_es.feed(sub_raw) { batch, mut inlines =>
-                process_md_batch(batch, mut inlines, mut sub_stack, mut sub_doc, mut sub_slugs, sub_raw, 0u64, editor_mode, empty_labels)
+                process_md_batch(batch, mut inlines, mut sub_stack, mut sub_doc, mut seen_slugs, sub_raw, 0u64, editor_mode, fn_labels)
             }
             sub_es.finish() { batch, mut inlines =>
-                process_md_batch(batch, mut inlines, mut sub_stack, mut sub_doc, mut sub_slugs, sub_raw, 0u64, editor_mode, empty_labels)
+                process_md_batch(batch, mut inlines, mut sub_stack, mut sub_doc, mut seen_slugs, sub_raw, 0u64, editor_mode, fn_labels)
             }
-            doc.blocks.push(.Footnote { label: move def.label, blocks: move sub_doc.blocks })
-            doc.starts.push(def.src_start)
-            doc.ends.push(def.src_end)
-            doc.children.push(Vec.new<u64>())
+            let at = doc.starts.len()
+            while at > 0u64 && doc.starts[at - 1u64] > def.src_start { at = at - 1u64 }
+            try { doc.blocks.insert(at, .Footnote { label: move def.label, blocks: move sub_doc.blocks })? } catch { _ => () }
+            try { doc.starts.insert(at, def.src_start)? } catch { _ => () }
+            try { doc.ends.insert(at, def.src_end)? } catch { _ => () }
+            try { doc.children.insert(at, Vec.new<u64>())? } catch { _ => () }
         }
     }
     doc
@@ -1410,4 +1417,26 @@ pub fn table_cells(row: str) -> Vec<ByteRange> {
         p = p + 1u64
     }
     out
+}
+
+/// Unicode default case folding without dropping punctuation from labels.
+pub fn folded_label(label: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(label.len())
+    let at = 0u64
+    while at < label.len() {
+        let ch = std.text.decode_char(label, at)
+        let cp = ch.c + 0u32
+        let end = at + ch.len
+        if cp < 128u32 {
+            out.push_byte((if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }).to_u8())
+        } else if special_fold(cp) is .Some(fold) {
+            out.push_str(fold)
+        } else if slug_delta(cp) != 0u32 {
+            out.push_str(slugify(label[at..end].clone()))
+        } else {
+            out.push_str(label[at..end].clone())
+        }
+        at = end
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
 }

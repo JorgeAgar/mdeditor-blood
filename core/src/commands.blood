@@ -568,3 +568,24 @@ pub fn cmd_toggle_checkbox(mut buf: Buffer, src_offset: u64) -> bool {
     }
     false
 }
+
+/// A closing fence uses the opening marker, at least as many times, and
+/// permits only indentation of up to three spaces and trailing whitespace.
+pub fn closes_fence(opening: str, candidate: str) -> bool {
+    let op: [u8] = opening
+    let cl: [u8] = candidate
+    let a = 0u64
+    while a < op.len() && op[a] == ' ' { a = a + 1u64 }
+    if a >= op.len() || (op[a] != 96u8 && op[a] != '~') { return false }
+    let count = 0u64
+    while a + count < op.len() && op[a + count] == op[a] { count = count + 1u64 }
+    if count < 3u64 { return false }
+    let i = 0u64
+    while i < cl.len() && cl[i] == ' ' { i = i + 1u64 }
+    if i > 3u64 { return false }
+    let start = i
+    while i < cl.len() && cl[i] == op[a] { i = i + 1u64 }
+    if i - start < count { return false }
+    while i < cl.len() && (cl[i] == ' ' || cl[i] == '\t' || cl[i] == '\r') { i = i + 1u64 }
+    i == cl.len()
+}

@@ -49,6 +49,8 @@
 #define MD_SPAN_MONO      16u
 #define MD_SPAN_SEMIBOLD  32u
 
+void md_host_input_area(uint64_t raw, double x, double y, double height);
+
 // Lifecycle & timing
 uint64_t md_host_now_ns(void);
 uint64_t md_host_open(uint64_t w, uint64_t h, const uint8_t *title, size_t title_len, uint64_t headless);
@@ -146,3 +148,6 @@ uint64_t md_host_list_fonts(uint8_t *dst, size_t dst_cap);
 uint64_t md_host_file_stat(const uint8_t *path, size_t path_len, uint64_t *out_info, size_t out_len);
 uint64_t md_host_atomic_write(const uint8_t *path, size_t path_len, const uint8_t *data, size_t data_len, uint64_t no_clobber);
 uint64_t md_host_realpath(const uint8_t *path, size_t path_len, uint8_t *dst, size_t dst_cap);
+uint64_t md_host_decode_extra(uint64_t raw, uint64_t first, const uint8_t *bytes, size_t len,
+                              uint8_t *delays, size_t cap);
+uint64_t md_host_take_download(uint64_t raw, const uint8_t *url, size_t len, uint64_t id);

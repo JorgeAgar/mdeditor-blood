@@ -268,3 +268,113 @@ pub fn line_range_at(text: str, at: u64) -> ByteRange {
     let e = std.bytes.find_byte(b, pos, n, '\n')
     ByteRange { start: s, end: e }
 }
+
+/// Resolve within the selected child, never by searching the whole document.
+/// Endpoints on hidden markup stay inside the enclosing delimiters.
+pub fn rendered_offset(doc: Document, src: str, pos: SelPos, end_bias: bool) -> Option<u64> {
+    let path = pos.key.path
+    if path.is_empty() { return .None }
+    let bi = path[0u64]
+    if bi >= doc.blocks.len() { return .None }
+    let start = doc.starts[bi]
+    let end = doc.ends[bi]
+    if path.len() > 1u64 && (doc.blocks[bi] is .List { .. } || doc.blocks[bi] is .Quote { .. }) {
+        let child = path[1u64]
+        if child < doc.children[bi].len() {
+            start = doc.children[bi][child]
+            if child + 1u64 < doc.children[bi].len() { end = doc.children[bi][child + 1u64] }
+        }
+    }
+    if start >= end || end > src.len() { return .None }
+    let pieces = Vec.new<TextPiece>()
+    collect_block_pieces(doc.blocks[bi], [bi], .BlankLine, mut pieces)
+    for piece in pieces {
+        if piece.key != pos.key { continue }
+        if piece.text.is_empty() || pos.offset > piece.text.len() { return .None }
+        let bytes: [u8] = src
+        let needle: [u8] = piece.text
+        let at = std.bytes.find(bytes, start, end, needle)
+        if at < end && std.bytes.find(bytes, at + 1u64, end, needle) >= end {
+            return .Some(at + pos.offset)
+        }
+        let dt = build_display_text(src[start..end].clone(), 0u64, 0u64)
+        let display: [u8] = dt.display
+        let ix = std.bytes.find(display, 0u64, display.len(), needle)
+        if ix >= display.len() || std.bytes.find(display, ix + 1u64, display.len(), needle) < display.len() { return .None }
+        let off = ix + pos.offset
+        let mapped = off
+        for hidden in dt.hidden {
+            if hidden.start > mapped || (end_bias && hidden.start == mapped) { break }
+            mapped = mapped + hidden.end - hidden.start
+        }
+        if mapped <= end - start { return .Some(start + mapped) }
+    }
+    .None
+}
+
+/// Nested code needs its own source span, independent of its virtual parent row.
+pub fn code_at(blk: Block, at: u64) -> Option<(u64, u64, str)> {
+    match blk {
+        .Code { start, end, lang, .. } => {
+            if at >= start && at < end { return .Some((start, end, lang.clone())) }
+        }
+        .Quote { blocks, .. } => {
+            for child in blocks {
+                if code_at(child, at) is .Some(found) { return .Some(found) }
+            }
+        }
+        .List { items, .. } => {
+            for it in items {
+                if it.src_start > at { break }
+                for child in it.blocks {
+                    if code_at(child, at) is .Some(found) { return .Some(found) }
+                }
+            }
+        }
+        _ => (),
+    }
+    .None
+}
+
+priv fn code_path(blk: Block, path: [u64], index: u64) -> Option<(u64, u64)> {
+    if index == path.len() {
+        if blk is .Code { start, end, .. } { return .Some((start, end)) }
+        return .None
+    }
+    let i = path[index]
+    match blk {
+        .Quote { blocks, .. } => {
+            if i < blocks.len() { return code_path(blocks[i], path, index + 1u64) }
+        }
+        .List { items, .. } => {
+            if i < items.len() && index + 1u64 < path.len() && path[index + 1u64] < items[i].blocks.len() {
+                return code_path(items[i].blocks[path[index + 1u64]], path, index + 2u64)
+            }
+        }
+        _ => (),
+    }
+    .None
+}
+
+pub fn nested_code_offset(doc: Document, buf: Buffer, pos: SelPos) -> Option<u64> {
+    let path = pos.key.path
+    if path.len() < 2u64 || path[0u64] >= doc.blocks.len() { return .None }
+    let .Some(span) = code_path(doc.blocks[path[0u64]], path.view_of(), 1u64) else { return .None }
+    let first = buf.line_at_offset(span.0)
+    let last = buf.line_at_offset(if span.1 > span.0 { span.1 - 1u64 } else { span.0 })
+    let opening = buf.line_text(first)
+    let prefix = fence_prefix(opening)
+    if prefix == 0u64 || last <= first { return .None }
+    let start = buf.line_start(first + 1u64)
+    let stop = buf.line_end(last)
+    let dt = nested_code_display(buf.text[start..stop].clone(), prefix)
+    .Some(start + dt.disp_to_src(pos.offset))
+}
+
+pub fn fence_prefix(opening: str) -> u64 {
+    let bytes: [u8] = opening
+    let i = 0u64
+    while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '>' || bytes[i] == '\t') { i = i + 1u64 }
+    if i + 3u64 > bytes.len() { return 0u64 }
+    if (bytes[i] == 96u8 || bytes[i] == '~') && bytes[i + 1u64] == bytes[i] && bytes[i + 2u64] == bytes[i] { i } else { 0u64 }
+}

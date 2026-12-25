@@ -214,12 +214,22 @@ pub fn build_display_text(src: str, caret_lo: u64, caret_hi: u64) -> DisplayText
 
 /// Code block DisplayText: maps CRLF by hiding `\n` (replacing `\r` -> `\n`) and `\t` -> `' '`.
 pub fn build_code_display_text(src: str) -> DisplayText {
+    nested_code_display(src, 0u64)
+}
+
+pub fn nested_code_display(src: str, prefix: u64) -> DisplayText {
     let sb: [u8] = src
     let n = sb.len()
     let hidden: Vec<ByteRange> = Vec.new<ByteRange>()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
     while i < n {
+        if prefix > 0u64 && (i == 0u64 || sb[i - 1u64] == '\n') {
+            let start = i
+            while i < n && i - start < prefix && (sb[i] == ' ' || sb[i] == '>' || sb[i] == '\t') { i = i + 1u64 }
+            if i > start { hidden.push(ByteRange { start, end: i }) }
+            if i == n { break }
+        }
         if sb[i] == '\r' && i + 1u64 < n && sb[i + 1u64] == '\n' {
             hidden.push(ByteRange { start: i + 1u64, end: i + 2u64 })
             out.push_byte('\n')

@@ -74,18 +74,21 @@ pub fn Tabs.close<T: std.Storable>(mut t: Tabs<T>, idx: u64) -> bool {
 /// Truncate tab title to at most `limit` Unicode scalars (4..=255), ending with `...` when truncated.
 pub fn truncate_tab_title(title: str, limit: u64) -> str {
     let cap = if limit < 4u64 { 4u64 } else if limit > 255u64 { 255u64 } else { limit }
-    let total = std.text.char_count(title)
-    if total <= cap { return title.clone() }
+    if title.len() <= cap { return title.clone() }
     let keep = cap - 3u64
     let cut_byte: u64 = 0u64
     let seen: u64 = 0u64
     let pos: u64 = 0u64
-    while pos < title.len() && seen < keep {
+    while pos < title.len() && seen <= cap {
         let dec = std.text.decode_char(title, pos)
         pos = pos + dec.len
-        cut_byte = pos
+        while pos < title.len() && !cluster_break(title, pos) {
+            pos = pos + std.text.decode_char(title, pos).len
+        }
+        if seen < keep { cut_byte = pos }
         seen = seen + 1u64
     }
+    if seen <= cap { return title.clone() }
     let head = title[0u64..cut_byte].clone()
     "${head}..."
 }

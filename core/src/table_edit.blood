@@ -527,3 +527,55 @@ pub fn EditableTable.format_rect(mut t: EditableTable, sel: GridSelection, delim
         }
     }
 }
+
+/// Intersect the visual selection with cell contents. Never include Markdown
+/// separators, alignment rows, padding or newlines in a destructive edit.
+pub fn visual_cell_range(ranges: [ByteRange], cell: CellSpan) -> Option<ByteRange> {
+    for range in ranges {
+        if range.start >= cell.end { break }
+        if range.end <= cell.start { continue }
+        let start = if range.start > cell.start { range.start } else { cell.start }
+        let end = if range.end < cell.end { range.end } else { cell.end }
+        if start < end { return .Some(ByteRange { start, end }) }
+    }
+    .None
+}
+
+pub fn table_visual_edit(mut buf: Buffer, st: u64, en: u64, ranges: [ByteRange], caret: u64, remove: bool) -> Option<(str, u64, CellCoord)> {
+    if ranges.is_empty() || en > buf.text.len() { return .None }
+    let .Some(header) = find_table_cell_span(buf, st, en, 0u64, 0u64) else { return .None }
+    let first = buf.line_at_offset(st)
+    let low = buf.line_at_offset(ranges[0u64].start)
+    let high = buf.line_at_offset(ranges[ranges.len() - 1u64].end)
+    let kept = std.bytes.Bytes.new()
+    let copied = std.bytes.Bytes.new()
+    let start = 0u64
+    let last = 0u64
+    let prev_line = 0u64
+    let dest = CellCoord { row: 0u64, col: 0u64 }
+    for line in low..=high {
+        if line < first || line == first + 1u64 { continue }
+        let row = if line == first { 0u64 } else { line - first - 1u64 }
+        if row > header.table_last_row { break }
+        for col in 0u64..header.cols {
+            if find_table_cell_span(buf, st, en, row, col) is .Some(cell) && visual_cell_range(ranges, cell) is .Some(r) {
+                if last == 0u64 {
+                    start = r.start
+                    dest = CellCoord { row, col }
+                } else {
+                    kept.push_str(buf.text[last..r.start].clone())
+                    copied.push_str(if prev_line == line { "\t" } else { "\n" })
+                }
+                copied.push_str(buf.text[r.start..r.end].clone())
+                last = r.end
+                prev_line = line
+            }
+        }
+    }
+    if last == 0u64 { return .None }
+    if remove {
+        let replacement = std.bytes.Bytes.into_str(move kept) ?? ""
+        let _ = buf.edit(start, last, replacement, caret, false)
+    }
+    .Some((std.bytes.Bytes.into_str(move copied) ?? "", start, dest))
+}

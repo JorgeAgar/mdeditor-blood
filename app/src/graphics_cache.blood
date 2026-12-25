@@ -58,16 +58,13 @@ priv fn strip_query_fragment(url: str) -> str {
 }
 
 pub fn is_remote_url(url: str) -> bool {
-    let low = url.trim()
-    if low.len() < 7u64 { return false }
-    let p7 = low[0u64..7u64].clone()
-    let is_http = p7 == "http://" || p7 == "HTTP://"
-    let is_https = low.len() >= 8u64 && (low[0u64..8u64] == "https://" || low[0u64..8u64] == "HTTPS://")
-    is_http || is_https
+    let low = mdcore.ascii_lower(url.trim())
+    low.starts_with("http://") || low.starts_with("https://")
 }
 
 pub fn resolve_local_image_path(url: str, base_dir: str) -> str {
-    let clean = mdcore.percent_decode(strip_query_fragment(url))
+    let path = if url.starts_with("file://") { url[7u64..url.len()].clone() } else { url.clone() }
+    let clean = mdcore.percent_decode(strip_query_fragment(path))
     if clean.starts_with("/") || base_dir.is_empty() {
         clean
     } else {
@@ -125,6 +122,11 @@ pub fn GraphicsCache.ensure_local_image(mut cache: GraphicsCache, host: u64, ful
     }
     let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full_path)?) } catch { _ => .None }
     if bytes_opt is .Some(bytes) {
+        if extra_image(mut cache, host, bytes.view_of(), st.mtime_ns, false) is .Some(ci) {
+            let result = (ci.host_id, ci.width, ci.height)
+            cache.images.insert(full_path.clone(), move ci)
+            return .Some(result)
+        }
         let is_svg = full_path.ends_with(".svg") || full_path.ends_with(".SVG")
         if mdcore.decode_image_bytes(bytes.view_of(), is_svg) is .Some(dec) {
             let ci = upload_decoded(mut cache, host, dec, st.mtime_ns, st.size, false)
@@ -161,14 +163,32 @@ pub fn GraphicsCache.ensure_remote_image(
         return .None
     }
     // Check if background fetch finished
-    let buf = std.bytes.Bytes.zeroed(4194304u64)
-    let st = HostFfi.fetch_poll(host, url, mut buf.slice_mut(0u64, 4194304u64))
-    if st == 0u64 {
-        return .None // still downloading in background
-    }
-    if st >= 2u64 {
+    let empty: [u8; 0] = []
+    let st = HostFfi.fetch_poll(host, url, mut empty)
+    if st == 0u64 { return .None }
+    let _ = cache.remote_inflight.remove(url)
+    if st > 2u64 {
+        let id = cache.next_img_id
+        let dims = HostFfi.take_download(host, url, id)
+        if dims > 1u64 {
+            let width = (dims >> 32u64).to_u32()
+            let height = (dims & 0xffffffffu64).to_u32()
+            cache.next_img_id = id + 1u64
+            cache.images.insert(url.clone(), CachedImage {
+                host_id: id, width, height, frame_ids: [id], frame_delays: [0u32],
+                cur_frame: 0u64, last_step_ms: 0.0, failed: false,
+                mtime_ns: 0u64, size: st - 2u64, is_remote: true,
+            })
+            return .Some((id, width, height))
+        }
         let n = st - 2u64
-        if n > 0u64 {
+        let buf = std.bytes.Bytes.zeroed(n)
+        if HostFfi.fetch_poll(host, url, mut buf.slice_mut(0u64, n)) == st {
+            if extra_image(mut cache, host, buf.view_of(), 0u64, true) is .Some(ci) {
+                let result = (ci.host_id, ci.width, ci.height)
+                cache.images.insert(url.clone(), move ci)
+                return .Some(result)
+            }
             let is_svg = url.ends_with(".svg") || url.contains(".svg?")
             if mdcore.decode_image_bytes(buf.view_of()[0u64..n], is_svg) is .Some(dec) {
                 let ci = upload_decoded(mut cache, host, dec, 0u64, n, true)
@@ -374,4 +394,27 @@ pub fn GraphicsCache.draw_mermaid(cache: GraphicsCache, host: u64, src: str, dar
         }
     }
     true
+}
+
+priv fn extra_image(mut cache: GraphicsCache, host: u64, bytes: [u8], modified: u64, remote: bool) -> Option<CachedImage> needs { HostFfi } {
+    let delays = std.bytes.Bytes.zeroed(2048u64)
+    let first = cache.next_img_id
+    let dims = HostFfi.decode_extra(host, first, bytes, mut delays.slice_mut(0u64, 2048u64))
+    if dims == 0u64 { return .None }
+    let ids = Vec.new<u64>()
+    let times = Vec.new<u32>()
+    let raw = delays.view_of()
+    for i in 0u64..512u64 {
+        let at = i * 4u64
+        let ms = raw[at].to_u32() | (raw[at + 1u64].to_u32() << 8u32) | (raw[at + 2u64].to_u32() << 16u32) | (raw[at + 3u64].to_u32() << 24u32)
+        if ms == 0u32 { break }
+        ids.push(first + i)
+        times.push(ms)
+    }
+    cache.next_img_id = first + ids.len()
+    .Some(CachedImage {
+        host_id: first, width: (dims >> 32u64).to_u32(), height: (dims & 0xffffffffu64).to_u32(),
+        frame_ids: move ids, frame_delays: move times, cur_frame: 0u64, last_step_ms: 0.0, failed: false,
+        mtime_ns: modified, size: bytes.len(), is_remote: remote,
+    })
 }

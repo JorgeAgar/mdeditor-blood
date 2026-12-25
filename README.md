@@ -8,13 +8,17 @@ A native Linux desktop Markdown viewer and live editor ported from `mdeditor-rs`
   - SIMD-accelerated GFM Markdown parsing (`md.EventStream`) with YAML/TOML front-matter stripping, footnote extraction, GFM callouts (`[!NOTE]`–`[!CAUTION]`), GitHub-compatible deduplicated heading slugs, inline `$...$` LaTeX (protected from CommonMark emphasis), display `$$...$$` / ```` ```math ```` blocks (`math.tex`), and ```` ```mermaid ```` diagrams (`mermaid`).
   - Hand-written syntax highlighter covering 30+ languages (Blood, Rust, C/C++, Go, Python, JS/TS, Shell, SQL, JSON, YAML/TOML, Diff, HTML/XML, CSS, Zig, Nix, Haskell, Elixir, etc.).
   - Virtualized row model (`Rows`) with content-hash scroll remapping on reload/edit, UTF-8 `Buffer` with coalesced undo/redo, live in-place delimiter hiding (`DisplayText`), `EditableTable` (cell navigation, rectangular selection, Markdown/TSV paste, drag reorder), full Vim modal engine, image path completion, smooth scroll physics, and JSON settings (`~/.config/mdeditor/settings.json`).
-- **`app/` (`mdeditor`)** — Native Linux Wayland + Cairo/Pango desktop application:
-  - Thin C23 Wayland host (`app/native/host_linux.c`) with `xdg-shell`, `xdg-decoration`, quad-buffered opaque `wl_shm` + `wl_surface.frame` vsync pacing, `wl_pointer` v8 (`axis_value120` + touchpad fling), `xkbcommon` keyboard + compose + repeat, clipboard & primary selection, drag-and-drop, native XDG Desktop Portal file dialogs (via lazy `dlopen("libgio-2.0.so.0")`, with `zenity`/`kdialog` fallback), non-blocking async remote image fetches, and single-instance Unix socket IPC (`mdeditor-blood-2.sock`).
-  - Lazy `dlopen` of Cairo/Pango/GObject so `--help`, `--version`, and warm single-instance IPC handoff pay zero graphics or font-init overhead.
-  - Pure Cairo vector rendering for `math.tex` display formulas, all 13 Mermaid diagram types (`flowchart`, `graph`, `sequenceDiagram`, `classDiagram`, `stateDiagram`/`stateDiagram-v2`, `erDiagram`, `gantt`, `pie`, `mindmap`, `journey`, `gitGraph`, `timeline`, `quadrantChart`), checkboxes, bullets, table drag handles, and toolbar icons; local + async HTTP(S) image cache supporting PNG, JPEG, WebP, BMP, QOI, PPM, SVG, and animated GIFs.
+- **`app/` (`mdeditor`)** — Native Linux Wayland and X11 + Cairo/Pango desktop application:
+  - Thin C23 Wayland host (`app/native/host_linux.c`) with `xdg-shell`, `xdg-decoration`, quad-buffered opaque `wl_shm` + `wl_surface.frame` vsync pacing, `wl_pointer` v8 (`axis_value120` + touchpad fling), `xkbcommon` keyboard + compose + repeat, clipboard & primary selection, drag-and-drop, native XDG Desktop Portal file dialogs (via GIO, with `zenity`/`kdialog` fallback), non-blocking async remote image fetches, and single-instance Unix socket IPC (`mdeditor-blood-2.sock`).
+  - Native Wayland fractional scaling, text input and activation protocols, SDL3 X11 fallback, and desktop color-scheme tracking via GIO.
+  - Pure Cairo vector rendering for `math.tex` display formulas, the original 13 Mermaid diagram types (`flowchart`, `graph`, `sequenceDiagram`, `classDiagram`, `stateDiagram`/`stateDiagram-v2`, `erDiagram`, `gantt`, `pie`, `mindmap`, `journey`, `gitGraph`, `timeline`, `quadrantChart`), checkboxes, bullets, table drag handles, and toolbar icons; local + async HTTP(S) image cache supporting PNG, JPEG, WebP, BMP, QOI, PPM, SVG, TIFF, ICO, animated WebP and animated GIFs.
   - **No PDF export** (omitted intentionally).
 
+Additional Mermaid support includes XY charts, Sankey flows, basic C4 relationships, compound states, sequence actors and activations, and hex class colors. See [feature parity](FEATURE-PARITY.md) for limitations.
+
 ## Build & Run
+
+Linux builds need SDL3, Cairo, GLib/GIO, Pango, Wayland, xkbcommon, libcurl, GdkPixbuf and libwebpdemux development files. TIFF and ICO support uses the installed GdkPixbuf loaders. Generated Wayland protocol bindings and Unicode tables are checked in. To refresh the Unicode tables with local ICU, run `python3 tools/unicode_tables.py`. Set `MDVIEW_SDL=1` to prefer the SDL backend. The benchmarks below predate these changes.
 
 ```bash
 # Typecheck workspace

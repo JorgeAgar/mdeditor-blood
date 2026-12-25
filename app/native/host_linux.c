@@ -1,5 +1,13 @@
 #define _GNU_SOURCE
 #include "host_linux.h"
+#include <SDL3/SDL.h>
+#include <curl/curl.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <webp/demux.h>
+#include "proto/fractional-scale-v1.h"
+#include "proto/viewporter.h"
+#include "proto/xdg-activation-v1.h"
+#include "proto/text-input-unstable-v3.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -292,6 +300,7 @@ typedef struct {
 
 typedef struct {
     char    *url;
+    GdkPixbuf *decoded;
     uint8_t *data;
     size_t   len;
     int      state; // 0=empty, 1=pending, 2=ready, 3=failed
@@ -434,15 +443,21 @@ typedef struct MdHost {
     struct xkb_compose_table *xkb_cmp_tbl;
     struct xkb_compose_state *xkb_cmp_st;
 
-    // X11 fallback (dynamically loaded only when Wayland is unavailable)
-    void            *xcb_dl;
-    void            *xcb_conn;
-    uint32_t         xcb_win;
-    uint32_t         xcb_gc;
-    uint32_t         xcb_wm_protocols;
-    uint32_t         xcb_wm_delete;
-    uint8_t         *x11_pixels;
-    size_t           x11_cap;
+    SDL_Window *window;
+    SDL_Keycode plain_key, shifted_key;
+    SDL_Cursor *cursor;
+    double unit;
+    char preedit[4096];
+    SDL_Rect ime_area;
+    char marked[4096], commit_text[4096];
+    bool ime_focused;
+    struct zwp_text_input_manager_v3 *input_manager;
+    struct zwp_text_input_v3 *input;
+    struct wp_viewporter *viewporter;
+    struct wp_viewport *viewport;
+    struct wp_fractional_scale_manager_v1 *scales;
+    struct wp_fractional_scale_v1 *fractional;
+    struct xdg_activation_v1 *activation;
 
     MdIpc           *ipc;
 
@@ -821,8 +836,68 @@ void md_host_ipc_close(uint64_t ipc_raw) {
 // System Dark/Light Theme (non-blocking at startup; D-Bus checked lazily)
 // ============================================================================
 
+// GIO delivers callbacks on the main thread. Keep the fallback until the
+// portal replies, so an unavailable desktop service never delays startup.
+static int portal_dark = -1;
+static bool portal_started;
+static bool portal_changed;
+
+static void read_color(GVariant *v) {
+    if (g_variant_is_of_type(v, G_VARIANT_TYPE_VARIANT)) {
+        GVariant *inner = g_variant_get_variant(v);
+        read_color(inner);
+        g_variant_unref(inner);
+    } else if (g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32)) {
+        unsigned value = g_variant_get_uint32(v);
+        portal_dark = value == 1 ? 1 : value == 2 ? 0 : -1;
+    }
+}
+
+static void color_reply(GObject *obj, GAsyncResult *result, gpointer data) {
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(obj), result, NULL);
+    if (!reply) return;
+    if (!portal_changed) {
+        GVariant *v = g_variant_get_child_value(reply, 0);
+        read_color(v);
+        g_variant_unref(v);
+    }
+    g_variant_unref(reply);
+}
+
+static void color_changed(GDBusConnection *bus, const char *sender, const char *path,
+                          const char *interface, const char *name, GVariant *args, gpointer data) {
+    if (!g_variant_is_of_type(args, G_VARIANT_TYPE("(ssv)"))) return;
+    const char *group, *key;
+    GVariant *v;
+    g_variant_get(args, "(&s&sv)", &group, &key, &v);
+    if (!strcmp(group, "org.freedesktop.appearance") && !strcmp(key, "color-scheme")) {
+        portal_changed = true;
+        read_color(v);
+    }
+    g_variant_unref(v);
+}
+
+static void color_bus(GObject *obj, GAsyncResult *result, gpointer data) {
+    GDBusConnection *bus = g_bus_get_finish(result, NULL);
+    if (!bus) return;
+    const char *service = "org.freedesktop.portal.Desktop";
+    const char *path = "/org/freedesktop/portal/desktop";
+    const char *iface = "org.freedesktop.portal.Settings";
+    g_dbus_connection_signal_subscribe(bus, service, iface, "SettingChanged", path,
+        "org.freedesktop.appearance", G_DBUS_SIGNAL_FLAGS_NONE, color_changed, NULL, NULL);
+    g_dbus_connection_call(bus, service, path, iface, "Read",
+        g_variant_new("(ss)", "org.freedesktop.appearance", "color-scheme"),
+        G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, color_reply, NULL);
+    // Hold the bus for the process lifetime to retain the signal subscription.
+}
+
 uint64_t md_host_system_dark(void) {
-    // Instant check with zero IPC / zero D-Bus blocking at startup
+    if (!portal_started && !getenv("MDVIEW_HEADLESS")) {
+        portal_started = true;
+        g_bus_get(G_BUS_TYPE_SESSION, NULL, color_bus, NULL);
+    }
+    if (portal_started) g_main_context_iteration(NULL, FALSE);
+    if (portal_dark >= 0) return portal_dark;
     const char *gtk_theme = getenv("GTK_THEME");
     if (gtk_theme && strcasestr(gtk_theme, "light")) return 0u;
     if (gtk_theme && strcasestr(gtk_theme, "dark")) return 1u;
@@ -1201,49 +1276,66 @@ typedef struct {
 static pthread_mutex_t g_fetch_life_mu = PTHREAD_MUTEX_INITIALIZER;
 static MdHost *g_live_host = NULL;
 
-static void *fetch_url_thread(void *arg) {
-    FetchReq *req = (FetchReq *)arg;
-    uint8_t *buf = NULL;
-    size_t len = 0, cap = 0;
-    int ok = 0;
+typedef struct { uint8_t *bytes; size_t len, cap; } Download;
+#define IMAGE_LIMIT (64u * 1024u * 1024u)
 
-    int fds[2];
-    if (pipe2(fds, O_CLOEXEC) == 0) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            dup2(fds[1], STDOUT_FILENO);
-            close(fds[0]);
-            close(fds[1]);
-            int dn = open("/dev/null", O_WRONLY);
-            if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
-            execlp("curl", "curl", "-fsSL", "--max-time", "10", "--max-filesize", "16777216", "--", req->url, (char *)NULL);
-            _exit(127);
-        } else if (pid > 0) {
-            close(fds[1]);
-            uint8_t tmp[16384];
-            ssize_t n;
-            while ((n = read(fds[0], tmp, sizeof(tmp))) > 0) {
-                if (len + (size_t)n > 16777216u) { len = 0; break; }
-                if (len + (size_t)n > cap) {
-                    size_t ncap = cap ? cap * 2 : 65536u;
-                    while (ncap < len + (size_t)n) ncap *= 2;
-                    uint8_t *nb = realloc(buf, ncap);
-                    if (!nb) { len = 0; break; }
-                    buf = nb;
-                    cap = ncap;
-                }
-                memcpy(buf + len, tmp, (size_t)n);
-                len += (size_t)n;
-            }
-            close(fds[0]);
-            int status = 0;
-            waitpid(pid, &status, 0);
-            if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && len > 0) ok = 1;
-        } else {
-            close(fds[0]);
-            close(fds[1]);
-        }
+static size_t receive_image(char *data, size_t size, size_t count, void *opaque) {
+    Download *d = opaque;
+    if (!size || count > (IMAGE_LIMIT - d->len) / size) return 0;
+    size_t n = size * count;
+    if (d->len + n > d->cap) {
+        size_t cap = d->cap ? d->cap : 16384;
+        while (cap < d->len + n) cap *= 2;
+        uint8_t *bytes = realloc(d->bytes, cap);
+        if (!bytes) return 0;
+        d->bytes = bytes;
+        d->cap = cap;
     }
+    memcpy(d->bytes + d->len, data, n);
+    d->len += n;
+    return n;
+}
+
+// Preserve animated and vector assets for their format-specific decoders.
+static GdkPixbuf *decode_download(const uint8_t *data, size_t len) {
+    if (len < 8) return NULL;
+    const char *type = !memcmp(data, "\x89PNG\r\n\032\n", 8) ? "png" :
+                       data[0] == 255 && data[1] == 216 ? "jpeg" : NULL;
+    if (!type) return NULL;
+    GdkPixbufLoader *loader = gdk_pixbuf_loader_new_with_type(type, NULL);
+    if (!loader) return NULL;
+    gboolean valid = gdk_pixbuf_loader_write(loader, data, len, NULL);
+    gboolean closed = gdk_pixbuf_loader_close(loader, NULL);
+    GdkPixbuf *pix = valid && closed ? gdk_pixbuf_loader_get_pixbuf(loader) : NULL;
+    GdkPixbuf *rgba = NULL;
+    if (pix && (uint64_t)gdk_pixbuf_get_width(pix)*gdk_pixbuf_get_height(pix) <= IMAGE_LIMIT / 4)
+        rgba = gdk_pixbuf_add_alpha(pix, FALSE, 0, 0, 0);
+    g_object_unref(loader);
+    return rgba;
+}
+
+static void *fetch_url_thread(void *arg) {
+    FetchReq *req = arg;
+    Download d = {0};
+    CURL *client = curl_easy_init();
+    int ok = 0;
+    if (client) {
+        curl_easy_setopt(client, CURLOPT_URL, req->url);
+        curl_easy_setopt(client, CURLOPT_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(client, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(client, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(client, CURLOPT_MAXREDIRS, 10L);
+        curl_easy_setopt(client, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(client, CURLOPT_TIMEOUT, 60L);
+        curl_easy_setopt(client, CURLOPT_FAILONERROR, 1L);
+        curl_easy_setopt(client, CURLOPT_WRITEFUNCTION, receive_image);
+        curl_easy_setopt(client, CURLOPT_WRITEDATA, &d);
+        ok = curl_easy_perform(client) == CURLE_OK && d.len;
+        curl_easy_cleanup(client);
+    }
+    uint8_t *buf = d.bytes;
+    size_t len = d.len;
+    GdkPixbuf *decoded = ok ? decode_download(buf, len) : NULL;
 
     pthread_mutex_lock(&g_fetch_life_mu);
     MdHost *h = (req->host == g_live_host) ? req->host : NULL;
@@ -1251,6 +1343,8 @@ static void *fetch_url_thread(void *arg) {
         pthread_mutex_lock(&h->fetch_mu);
         if (req->slot >= 0 && req->slot < MAX_HOST_FETCHES && h->fetches[req->slot].state == 1) {
             if (ok) {
+                h->fetches[req->slot].decoded = decoded;
+                decoded = NULL;
                 h->fetches[req->slot].data = buf;
                 h->fetches[req->slot].len = len;
                 h->fetches[req->slot].state = 2;
@@ -1264,6 +1358,7 @@ static void *fetch_url_thread(void *arg) {
         host_push_event(h, ev);
     }
     pthread_mutex_unlock(&g_fetch_life_mu);
+    if (decoded) g_object_unref(decoded);
     free(buf);
     free(req->url);
     free(req);
@@ -1273,7 +1368,7 @@ static void *fetch_url_thread(void *arg) {
 uint64_t md_host_fetch_url_async(uint64_t h_raw, const uint8_t *url, size_t url_len) {
     MdHost *h = (MdHost *)(uintptr_t)h_raw;
     if (!h || !url || url_len == 0 || url_len > 4096) return 0u;
-    if (h->headless) return 0u; // Never block or spawn curl in headless/trace mode!
+    if (h->headless) return 0u; // Never fetch remote content in headless/trace mode!
     char *u = malloc(url_len + 1);
     if (!u) return 0u;
     memcpy(u, url, url_len);
@@ -1295,13 +1390,18 @@ uint64_t md_host_fetch_url_async(uint64_t h_raw, const uint8_t *url, size_t url_
         return 0u;
     }
     h->fetches[slot].url = strdup(u);
+    if (!h->fetches[slot].url) {
+        pthread_mutex_unlock(&h->fetch_mu);
+        free(u);
+        return 0;
+    }
     h->fetches[slot].data = NULL;
     h->fetches[slot].len = 0;
     h->fetches[slot].state = 1;
     pthread_mutex_unlock(&h->fetch_mu);
 
     FetchReq *req = malloc(sizeof(FetchReq));
-    if (!req) { free(u); return 0u; }
+    if (!req) goto launch_failed;
     req->host = h;
     req->slot = slot;
     req->url = u;
@@ -1310,9 +1410,38 @@ uint64_t md_host_fetch_url_async(uint64_t h_raw, const uint8_t *url, size_t url_
         pthread_detach(th);
         return 1u;
     }
+launch_failed:
+    pthread_mutex_lock(&h->fetch_mu);
+    free(h->fetches[slot].url);
+    h->fetches[slot] = (MdFetchSlot){0};
+    pthread_mutex_unlock(&h->fetch_mu);
     free(u);
     free(req);
     return 0u;
+}
+
+// For an already decoded download, take ownership on the UI thread.
+// Width and height are returned in the high and low halves respectively.
+uint64_t md_host_take_download(uint64_t raw, const uint8_t *url, size_t len, uint64_t id) {
+    MdHost *h = (MdHost *)(uintptr_t)raw;
+    if (!h || !url || !len) return 0;
+    GdkPixbuf *pix = NULL;
+    pthread_mutex_lock(&h->fetch_mu);
+    for (int i = 0; i < MAX_HOST_FETCHES; i++) {
+        MdFetchSlot *slot = &h->fetches[i];
+        if (!slot->decoded || strlen(slot->url) != len || memcmp(slot->url, url, len)) continue;
+        pix = slot->decoded;
+        free(slot->url);
+        free(slot->data);
+        *slot = (MdFetchSlot){0};
+        break;
+    }
+    pthread_mutex_unlock(&h->fetch_mu);
+    if (!pix) return 0;
+    uint64_t w = gdk_pixbuf_get_width(pix), hp = gdk_pixbuf_get_height(pix);
+    uint64_t ok = md_host_image_upload(raw, id, gdk_pixbuf_get_pixels(pix), w*hp*4, w, hp);
+    g_object_unref(pix);
+    return ok ? (w << 32) | hp : 1;
 }
 
 // Returns: 0 = pending/unknown, 1 = failed, >= 2 => (bytes_copied + 2)
@@ -1328,15 +1457,25 @@ uint64_t md_host_fetch_poll(uint64_t h_raw, const uint8_t *url, size_t url_len, 
         if (h->fetches[i].url && strcmp(h->fetches[i].url, u) == 0) {
             int st = h->fetches[i].state;
             if (st == 1) { pthread_mutex_unlock(&h->fetch_mu); return 0u; }
-            if (st == 3) { pthread_mutex_unlock(&h->fetch_mu); return 1u; }
+            if (st == 3) {
+                free(h->fetches[i].url);
+                h->fetches[i] = (MdFetchSlot){0};
+                pthread_mutex_unlock(&h->fetch_mu);
+                return 1u;
+            }
             if (st == 2) {
                 size_t n = h->fetches[i].len;
+                if (!dst_cap) {
+                    pthread_mutex_unlock(&h->fetch_mu);
+                    return n + 2u;
+                }
                 if (n <= dst_cap && dst) {
                     memcpy(dst, h->fetches[i].data, n);
                     free(h->fetches[i].data);
                     h->fetches[i].data = NULL;
                     h->fetches[i].len = 0;
-                    h->fetches[i].state = 3; // consumed
+                    free(h->fetches[i].url);
+                    h->fetches[i] = (MdFetchSlot){0};
                     pthread_mutex_unlock(&h->fetch_mu);
                     return (uint64_t)n + 2u;
                 }
@@ -2103,9 +2242,19 @@ static const struct xdg_toplevel_listener xdg_top_listener = {
     .close = xdg_top_close,
 };
 
+#include "wayland_desktop.inc"
+
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
     MdHost *h = (MdHost *)data;
-    if (strcmp(iface, wl_compositor_interface.name) == 0) {
+    if (!strcmp(iface, wp_viewporter_interface.name)) {
+        h->viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
+    } else if (!strcmp(iface, wp_fractional_scale_manager_v1_interface.name)) {
+        h->scales = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1);
+    } else if (!strcmp(iface, xdg_activation_v1_interface.name)) {
+        h->activation = wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1);
+    } else if (!strcmp(iface, zwp_text_input_manager_v3_interface.name)) {
+        h->input_manager = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
+    } else if (strcmp(iface, wl_compositor_interface.name) == 0) {
         h->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, ver < 4 ? ver : 4);
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         h->wl_shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
@@ -2159,6 +2308,15 @@ static int init_wayland(MdHost *h, const char *title) {
     }
 
     h->wl_surf = wl_compositor_create_surface(h->wl_comp);
+    if (h->scales && h->viewporter) {
+        h->viewport = wp_viewporter_get_viewport(h->viewporter, h->wl_surf);
+        h->fractional = wp_fractional_scale_manager_v1_get_fractional_scale(h->scales, h->wl_surf);
+        wp_fractional_scale_v1_add_listener(h->fractional, &scale_listener, h);
+    }
+    if (h->input_manager && h->wl_seat) {
+        h->input = zwp_text_input_manager_v3_get_text_input(h->input_manager, h->wl_seat);
+        zwp_text_input_v3_add_listener(h->input, &input_listener, h);
+    }
     h->xdg_surf = xdg_wm_base_get_xdg_surface(h->xdg_base, h->wl_surf);
     xdg_surface_add_listener(h->xdg_surf, &xdg_surf_listener, h);
     h->xdg_top = xdg_surface_get_toplevel(h->xdg_surf);
@@ -2187,10 +2345,7 @@ static int init_wayland(MdHost *h, const char *title) {
     return 1;
 }
 
-static int init_x11(MdHost *h, const char *title) {
-    (void)h; (void)title;
-    return 0;
-}
+#include "sdl_window.inc"
 
 uint64_t md_host_open(uint64_t w, uint64_t h_px, const uint8_t *title, size_t title_len, uint64_t headless) {
     if (!load_gfx_api()) return 0;
@@ -2216,10 +2371,12 @@ uint64_t md_host_open(uint64_t w, uint64_t h_px, const uint8_t *title, size_t ti
     }
 
     if (!h->headless) {
-        if (!init_wayland(h, tbuf)) {
-            if (!init_x11(h, tbuf)) {
-                h->headless = 1;
-            }
+        const int prefer_sdl = getenv("MDVIEW_SDL") || (!getenv("WAYLAND_DISPLAY") && getenv("DISPLAY"));
+        if (!(prefer_sdl ? init_sdl(h, tbuf) || init_wayland(h, tbuf)
+                          : init_wayland(h, tbuf) || init_sdl(h, tbuf))) {
+            fprintf(stderr, "mdeditor: no display available: %s\n", SDL_GetError());
+            md_host_close((uintptr_t)h);
+            return 0;
         }
     }
 
@@ -2250,6 +2407,7 @@ void md_host_close(uint64_t h_raw) {
     }
     pthread_mutex_lock(&h->fetch_mu);
     for (int i = 0; i < MAX_HOST_FETCHES; i++) {
+        if (h->fetches[i].decoded) g_object_unref(h->fetches[i].decoded);
         free(h->fetches[i].url);
         free(h->fetches[i].data);
         h->fetches[i].url = NULL;
@@ -2272,6 +2430,13 @@ void md_host_close(uint64_t h_raw) {
     if (h->xdg_deco) zxdg_toplevel_decoration_v1_destroy(h->xdg_deco);
     if (h->xdg_top) xdg_toplevel_destroy(h->xdg_top);
     if (h->xdg_surf) xdg_surface_destroy(h->xdg_surf);
+    if (h->input) zwp_text_input_v3_destroy(h->input);
+    if (h->input_manager) zwp_text_input_manager_v3_destroy(h->input_manager);
+    if (h->fractional) wp_fractional_scale_v1_destroy(h->fractional);
+    if (h->viewport) wp_viewport_destroy(h->viewport);
+    if (h->scales) wp_fractional_scale_manager_v1_destroy(h->scales);
+    if (h->viewporter) wp_viewporter_destroy(h->viewporter);
+    if (h->activation) xdg_activation_v1_destroy(h->activation);
     if (h->wl_surf) wl_surface_destroy(h->wl_surf);
     if (h->wl_clip_src) wl_data_source_destroy(h->wl_clip_src);
     if (h->wl_clip_offer) wl_data_offer_destroy(h->wl_clip_offer);
@@ -2296,7 +2461,11 @@ void md_host_close(uint64_t h_raw) {
     if (h->xkb_st) xkb_state_unref(h->xkb_st);
     if (h->xkb_map) xkb_keymap_unref(h->xkb_map);
     if (h->xkb_ctx) xkb_context_unref(h->xkb_ctx);
-    free(h->x11_pixels);
+    if (h->window) {
+        SDL_DestroyCursor(h->cursor);
+        SDL_DestroyWindow(h->window);
+        SDL_Quit();
+    }
     free(h->clip_buf);
     free(h->prim_buf);
     ev_clear(&h->cur_ev);
@@ -2316,6 +2485,7 @@ void md_host_set_title(uint64_t h_raw, const uint8_t *title, size_t title_len) {
     size_t n = title_len < sizeof(buf) - 1 ? title_len : sizeof(buf) - 1;
     memcpy(buf, title, n);
     buf[n] = '\0';
+    if (h->window) SDL_SetWindowTitle(h->window, buf);
     if (h->xdg_top) {
         xdg_toplevel_set_title(h->xdg_top, buf);
         wl_display_flush(h->wl_disp);
@@ -2326,6 +2496,12 @@ void md_host_set_cursor(uint64_t h_raw, uint64_t kind) {
     MdHost *h = (MdHost *)(uintptr_t)h_raw;
     if (!h || h->cur_cursor == kind) return;
     h->cur_cursor = kind;
+    if (h->window) {
+        const SDL_SystemCursor shapes[] = { SDL_SYSTEM_CURSOR_DEFAULT, SDL_SYSTEM_CURSOR_TEXT,
+            SDL_SYSTEM_CURSOR_POINTER, SDL_SYSTEM_CURSOR_MOVE, SDL_SYSTEM_CURSOR_MOVE };
+        SDL_Cursor *next = SDL_CreateSystemCursor(shapes[kind < 5 ? kind : 0]);
+        if (next) { SDL_SetCursor(next); SDL_DestroyCursor(h->cursor); h->cursor = next; }
+    }
     if (h->wl_ptr) {
         apply_wayland_cursor(h, h->last_serial);
         wl_display_flush(h->wl_disp);
@@ -2357,9 +2533,18 @@ uint64_t md_host_poll_event(uint64_t h_raw, uint64_t wait_ms) {
     }
 
     ev_clear(&h->cur_ev);
-    if (host_pop_event(h, &h->cur_ev)) return h->cur_ev.kind;
+    if (host_pop_event(h, &h->cur_ev)) {
+        if (h->cur_ev.kind == MD_EV_IPC_PATH) raise_window(h);
+        return h->cur_ev.kind;
+    }
 
-    if (h->wl_disp) {
+    if (h->window) {
+        SDL_Event event;
+        if (SDL_WaitEventTimeout(&event, (int)wait_ms)) {
+            sdl_event(h, &event);
+            for (int i = 0; i < 64 && SDL_PollEvent(&event); ++i) sdl_event(h, &event);
+        }
+    } else if (h->wl_disp) {
         wl_display_dispatch_pending(h->wl_disp);
         if (host_pop_event(h, &h->cur_ev)) return h->cur_ev.kind;
 
@@ -2394,7 +2579,10 @@ uint64_t md_host_poll_event(uint64_t h_raw, uint64_t wait_ms) {
         poll(&pfd, 1, (int)wait_ms);
     }
 
-    if (host_pop_event(h, &h->cur_ev)) return h->cur_ev.kind;
+    if (host_pop_event(h, &h->cur_ev)) {
+        if (h->cur_ev.kind == MD_EV_IPC_PATH) raise_window(h);
+        return h->cur_ev.kind;
+    }
     return MD_EV_NONE;
 }
 
@@ -2433,6 +2621,10 @@ uint64_t md_host_begin_frame(uint64_t h_raw, uint32_t bg_rgba) {
     uint64_t w = h->width > 0 ? h->width : 1u;
     uint64_t hp = h->height > 0 ? h->height : 1u;
 
+    if (h->window || h->viewport) {
+        w = lround(w * h->scale);
+        hp = lround(hp * h->scale);
+    }
     if (h->wl_disp && h->wl_shm) {
         // VSync pacing: after the initial frame is committed, wait for wl_surface.frame done
         // so we never commit faster than the compositor's refresh rate or overwrite live buffers!
@@ -2462,6 +2654,7 @@ uint64_t md_host_begin_frame(uint64_t h_raw, uint32_t bg_rgba) {
         h->cur_slot = slot;
         h->draw_surf = cairo_image_surface_create_for_data(
             h->shm_data[slot], CAIRO_FORMAT_RGB24, (int)w, (int)hp, (int)(w * 4u));
+        if (h->viewport) cairo_surface_set_device_scale(h->draw_surf, h->scale, h->scale);
         h->cr = cairo_create(h->draw_surf);
         if (h->layout) pango_cairo_update_layout(h->cr, h->layout);
         else h->layout = pango_cairo_create_layout(h->cr);
@@ -2472,6 +2665,7 @@ uint64_t md_host_begin_frame(uint64_t h_raw, uint32_t bg_rgba) {
             if (h->cr) cairo_destroy(h->cr);
             if (h->draw_surf) cairo_surface_destroy(h->draw_surf);
             h->draw_surf = cairo_image_surface_create(CAIRO_FORMAT_RGB24, (int)w, (int)hp);
+            if (h->window) cairo_surface_set_device_scale(h->draw_surf, h->scale, h->scale);
             h->cr = cairo_create(h->draw_surf);
             if (h->layout) pango_cairo_update_layout(h->cr, h->layout);
             else h->layout = pango_cairo_create_layout(h->cr);
@@ -2487,7 +2681,16 @@ uint64_t md_host_begin_frame(uint64_t h_raw, uint32_t bg_rgba) {
 void md_host_end_frame(uint64_t h_raw) {
     MdHost *h = (MdHost *)(uintptr_t)h_raw;
     if (!h || !h->draw_surf) return;
+    if (*h->preedit) {
+        double unit = h->window ? h->unit : 1;
+        double x = h->ime_area.x * unit, y = h->ime_area.y * unit;
+        double width = fmax(20.0, h->width - x);
+        md_host_fill_rect(h_raw, x, y, width, 24, 0, 0x263445ff);
+        md_host_text_draw(h_raw, x, y, (uint8_t *)h->preedit, strlen(h->preedit), NULL, 0,
+                          width, 16, 0, 0, 0xffffffff);
+    }
     cairo_surface_flush(h->draw_surf);
+    if (h->window) sdl_present(h);
 
     if (h->wl_disp && h->wl_surf && h->shm_buf[h->cur_slot]) {
         if (h->wl_comp && (h->opaque_w != h->width || h->opaque_h != h->height)) {
@@ -2512,7 +2715,8 @@ void md_host_end_frame(uint64_t h_raw) {
 
         h->shm_busy[h->cur_slot] = 1;
         wl_surface_attach(h->wl_surf, h->shm_buf[h->cur_slot], 0, 0);
-        wl_surface_damage_buffer(h->wl_surf, 0, 0, (int32_t)h->width, (int32_t)h->height);
+        if (h->viewport) wp_viewport_set_destination(h->viewport, h->width, h->height);
+        wl_surface_damage_buffer(h->wl_surf, 0, 0, INT32_MAX, INT32_MAX);
         wl_surface_commit(h->wl_surf);
         wl_display_flush(h->wl_disp);
     }
@@ -2677,7 +2881,7 @@ uint64_t md_host_image_upload(uint64_t h_raw, uint64_t id, const uint8_t *rgba, 
         if (h->images[i].id == id) { slot = i; break; }
         if (slot < 0 && h->images[i].id == 0) slot = i;
     }
-    if (slot < 0) slot = 0;
+    if (slot < 0) return 0u;
     if (h->images[slot].surf) cairo_surface_destroy(h->images[slot].surf);
     free(h->images[slot].pixels);
 
@@ -3005,6 +3209,11 @@ void md_host_clipboard_set(uint64_t h_raw, const uint8_t *text, size_t text_len,
     if (text_len > 0) memcpy(copy, text, text_len);
     copy[text_len] = '\0';
 
+    if (h->window) {
+        if (primary) SDL_SetPrimarySelectionText(copy); else SDL_SetClipboardText(copy);
+        free(copy);
+        return;
+    }
     if (primary) {
         free(h->prim_buf);
         h->prim_buf = copy;
@@ -3039,6 +3248,14 @@ void md_host_clipboard_set(uint64_t h_raw, const uint8_t *text, size_t text_len,
 uint64_t md_host_clipboard_get(uint64_t h_raw, uint64_t primary, uint8_t *dst, size_t dst_cap) {
     MdHost *h = (MdHost *)(uintptr_t)h_raw;
     if (!h || !dst || dst_cap == 0) return 0u;
+    if (h->window) {
+        char *value = primary ? SDL_GetPrimarySelectionText() : SDL_GetClipboardText();
+        if (!value) return 0;
+        size_t n = strnlen(value, dst_cap);
+        memcpy(dst, value, n);
+        SDL_free(value);
+        return n;
+    }
     if (!primary && h->wl_clip_src && h->clip_buf) {
         size_t n = h->clip_len < dst_cap ? h->clip_len : dst_cap;
         memcpy(dst, h->clip_buf, n);
@@ -3145,7 +3362,7 @@ uint64_t md_host_atomic_write(const uint8_t *path, size_t path_len, const uint8_
     if (fd < 0) return 0u;
     if (has_orig) fchmod(fd, orig_mode);
     int ok = write_all_fd(fd, data, data_len);
-    if (ok) fsync(fd);
+    if (ok && fsync(fd) != 0) ok = 0;
     close(fd);
     if (!ok) {
         unlink(tmp);
@@ -3178,4 +3395,58 @@ uint64_t md_host_realpath(const uint8_t *path, size_t path_len, uint8_t *dst, si
     if (n > dst_cap) n = dst_cap;
     memcpy(dst, resolved, n);
     return (uint64_t)n;
+}
+
+// Return packed dimensions and one little-endian delay per uploaded frame.
+// Bound aggregate decoded storage as well as the number of frame handles.
+uint64_t md_host_decode_extra(uint64_t raw, uint64_t first, const uint8_t *bytes, size_t len,
+                              uint8_t *delays, size_t cap) {
+    if (!raw || !bytes || len < 8 || !delays || cap < 4) return 0;
+    memset(delays, 0, cap);
+    if (len >= 12 && !memcmp(bytes, "RIFF", 4) && !memcmp(bytes + 8, "WEBP", 4)) {
+        WebPData data = {bytes, len};
+        WebPAnimDecoder *dec = WebPAnimDecoderNew(&data, NULL);
+        if (!dec) return 0;
+        WebPAnimInfo info;
+        uint64_t result = 0;
+        if (WebPAnimDecoderGetInfo(dec, &info)) {
+            uint64_t pixels = (uint64_t)info.canvas_width * info.canvas_height;
+            int previous = 0, timestamp;
+            uint8_t *frame;
+            for (size_t i = 0; pixels && i < cap / 4 && pixels <= IMAGE_LIMIT / (i+1)
+                 && WebPAnimDecoderHasMoreFrames(dec); ++i) {
+                if (!WebPAnimDecoderGetNext(dec, &frame, &timestamp) ||
+                    !md_host_image_upload(raw, first + i, frame, pixels * 4, info.canvas_width, info.canvas_height)) break;
+                uint32_t delay = timestamp > previous ? timestamp - previous : 100;
+                memcpy(delays + 4*i, &delay, 4);
+                previous = timestamp;
+                result = ((uint64_t)info.canvas_width << 32) | info.canvas_height;
+            }
+        }
+        WebPAnimDecoderDelete(dec);
+        return result;
+    }
+    const char *type = !memcmp(bytes, "II*\0", 4) || !memcmp(bytes, "MM\0*", 4) ? "tiff" :
+                       !memcmp(bytes, "\0\0\1\0", 4) ? "ico" : NULL;
+    if (!type) return 0;
+    GdkPixbufLoader *loader = gdk_pixbuf_loader_new_with_type(type, NULL);
+    if (!loader) return 0;
+    gboolean valid = gdk_pixbuf_loader_write(loader, bytes, len, NULL);
+    gboolean closed = gdk_pixbuf_loader_close(loader, NULL);
+    GdkPixbuf *pix = valid && closed ? gdk_pixbuf_loader_get_pixbuf(loader) : NULL;
+    uint64_t result = 0;
+    if (pix) {
+        int w = gdk_pixbuf_get_width(pix), h = gdk_pixbuf_get_height(pix);
+        if (w > 0 && h > 0 && (uint64_t)w*h <= IMAGE_LIMIT) {
+            GdkPixbuf *rgba = gdk_pixbuf_add_alpha(pix, FALSE, 0, 0, 0);
+            if (rgba && gdk_pixbuf_get_rowstride(rgba) == w*4 &&
+                md_host_image_upload(raw, first, gdk_pixbuf_get_pixels(rgba), (size_t)w*h*4, w, h)) {
+                result = ((uint64_t)w << 32) | (uint32_t)h;
+                delays[0] = 100;
+            }
+            if (rgba) g_object_unref(rgba);
+        }
+    }
+    g_object_unref(loader);
+    return result;
 }

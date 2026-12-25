@@ -1,0 +1,1778 @@
+namespace mdeditor
+
+priv fn pack_richtext_spans_ex(
+    rt: mdcore.RichText,
+    theme: mdcore.Theme,
+    sel_range: Option<mdcore.ByteRange>,
+    base_weight: u32,
+    completed: bool,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity((rt.spans.len() + 3u64) * 24u64)
+    // Base weight / completed strike across ENTIRE text first so plain text stays bold/semibold even with inline spans!
+    if rt.text.len() > 0u64 && (base_weight != 0u32 || completed) {
+        let bfg: u32 = if completed { theme.muted.pack() } else { 0u32 }
+        let bfl: u32 = base_weight | (if completed { SPAN_STRIKE } else { 0u32 })
+        push_span_rec(mut out, 0u64, rt.text.len(), bfg, 0u32, bfl)
+    }
+    for sp in rt.spans {
+        let flags: u32 = base_weight | (if completed { SPAN_STRIKE } else { 0u32 })
+        if (sp.style & mdcore.STYLE_BOLD) != 0u8 { flags = flags | SPAN_BOLD }
+        if (sp.style & mdcore.STYLE_ITALIC) != 0u8 { flags = flags | SPAN_ITALIC }
+        if (sp.style & mdcore.STYLE_STRIKE) != 0u8 { flags = flags | SPAN_STRIKE }
+        if (sp.style & mdcore.STYLE_CODE) != 0u8 { flags = flags | SPAN_MONO }
+        if (sp.style & mdcore.STYLE_LINK) != 0u8 { flags = flags | SPAN_UNDERLINE }
+
+        let fg: u32 = if completed {
+            theme.muted.pack()
+        } else if (sp.style & mdcore.STYLE_LINK) != 0u8 {
+            theme.link.pack()
+        } else {
+            0u32
+        }
+        let bg: u32 = if (sp.style & mdcore.STYLE_CODE) != 0u8 {
+            theme.code_bg.pack()
+        } else {
+            0u32
+        }
+        push_span_rec(mut out, sp.start, sp.end, fg, bg, flags)
+    }
+    if sel_range is .Some(sr) {
+        push_span_rec(mut out, sr.start, sr.end, 0u32, theme.selection.pack(), 0u32)
+    }
+    out
+}
+
+priv fn pack_richtext_spans(
+    rt: mdcore.RichText,
+    theme: mdcore.Theme,
+    sel_range: Option<mdcore.ByteRange>,
+    extra_bold: bool,
+) -> std.bytes.Bytes {
+    pack_richtext_spans_ex(rt, theme, sel_range, if extra_bold { SPAN_BOLD } else { 0u32 }, false)
+}
+
+priv fn pack_code_spans(
+    highlights: [mdcore.Highlight],
+    base_off: u64,
+    chunk_len: u64,
+    theme: mdcore.Theme,
+    sel_range: Option<mdcore.ByteRange>,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(highlights.len() * 24u64 + 24u64)
+    let chunk_end = base_off + chunk_len
+    for hl in highlights {
+        if hl.end <= base_off || hl.start >= chunk_end { continue }
+        let s = if hl.start > base_off { hl.start - base_off } else { 0u64 }
+        let e = if hl.end < chunk_end { hl.end - base_off } else { chunk_len }
+        if s < e {
+            let fl: u32 = if hl.tok is .Comment { SPAN_ITALIC } else { 0u32 }
+            push_span_rec(mut out, s, e, theme.token(hl.tok).pack(), 0u32, fl)
+        }
+    }
+    if sel_range is .Some(sr) {
+        push_span_rec(mut out, sr.start, sr.end, 0u32, theme.selection.pack(), 0u32)
+    }
+    out
+}
+
+priv fn pack_display_spans(
+    dt: mdcore.DisplayText,
+    theme: mdcore.Theme,
+    sel_lo: u64,
+    sel_hi: u64,
+    base_weight: u32,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity((dt.spans.len() + dt.muted_spans.len() + 3u64) * 24u64)
+    if base_weight != 0u32 && dt.display.len() > 0u64 {
+        push_span_rec(mut out, 0u64, dt.display.len(), 0u32, 0u32, base_weight)
+    }
+    for sp in dt.spans {
+        let flags: u32 = base_weight
+        if (sp.style & mdcore.STYLE_BOLD) != 0u8 { flags = flags | SPAN_BOLD }
+        if (sp.style & mdcore.STYLE_ITALIC) != 0u8 { flags = flags | SPAN_ITALIC }
+        if (sp.style & mdcore.STYLE_STRIKE) != 0u8 { flags = flags | SPAN_STRIKE }
+        if (sp.style & mdcore.STYLE_CODE) != 0u8 { flags = flags | SPAN_MONO }
+        if (sp.style & mdcore.STYLE_LINK) != 0u8 { flags = flags | SPAN_UNDERLINE }
+        let fg: u32 = if (sp.style & mdcore.STYLE_LINK) != 0u8 { theme.link.pack() } else { 0u32 }
+        let bg: u32 = if (sp.style & mdcore.STYLE_CODE) != 0u8 { theme.code_bg.pack() } else { 0u32 }
+        push_span_rec(mut out, sp.start, sp.end, fg, bg, flags)
+    }
+    // Revealed Markdown delimiters rendered muted (`MARKER` in mdeditor-rs)
+    for mr in dt.muted_spans {
+        if mr.start < mr.end {
+            push_span_rec(mut out, mr.start, mr.end, theme.muted.pack(), 0u32, 0u32)
+        }
+    }
+    if sel_lo < sel_hi {
+        push_span_rec(mut out, sel_lo, sel_hi, 0u32, theme.selection.pack(), 0u32)
+    }
+    out
+}
+
+// ============================================================================
+// Crisp Cairo Vector Icons (Zero Fontconfig Fallback!)
+// ============================================================================
+
+priv fn draw_gear_icon(h: u64, cx: f64, cy: f64, rgba: u32) needs { HostFfi } {
+    HostFfi.draw_arc(h, cx, cy, 4.4, 0.0, 6.283185, 1.8, rgba)
+    HostFfi.draw_line(h, cx, cy - 7.4, cx, cy - 5.0, 1.8, rgba, 0.0)
+    HostFfi.draw_line(h, cx, cy + 5.0, cx, cy + 7.4, 1.8, rgba, 0.0)
+    HostFfi.draw_line(h, cx - 7.4, cy, cx - 5.0, cy, 1.8, rgba, 0.0)
+    HostFfi.draw_line(h, cx + 5.0, cy, cx + 7.4, cy, 1.8, rgba, 0.0)
+    HostFfi.draw_line(h, cx - 5.2, cy - 5.2, cx - 3.5, cy - 3.5, 1.6, rgba, 0.0)
+    HostFfi.draw_line(h, cx + 3.5, cy + 3.5, cx + 5.2, cy + 5.2, 1.6, rgba, 0.0)
+    HostFfi.draw_line(h, cx + 5.2, cy - 5.2, cx + 3.5, cy - 3.5, 1.6, rgba, 0.0)
+    HostFfi.draw_line(h, cx - 3.5, cy + 3.5, cx - 5.2, cy + 5.2, 1.6, rgba, 0.0)
+}
+
+/// 18x18 Source `</>` icon matching `mdeditor-rs/src/viewer/files.rs`
+priv fn draw_source_icon(h: u64, cx: f64, cy: f64, rgba: u32) needs { HostFfi } {
+    // Left `<`
+    HostFfi.draw_line(h, cx - 4.0, cy - 3.5, cx - 7.5, cy, 1.6, rgba, 0.0)
+    HostFfi.draw_line(h, cx - 7.5, cy, cx - 4.0, cy + 3.5, 1.6, rgba, 0.0)
+    // Middle `/`
+    HostFfi.draw_line(h, cx + 1.5, cy - 5.5, cx - 1.5, cy + 5.5, 1.5, rgba, 0.0)
+    // Right `>`
+    HostFfi.draw_line(h, cx + 4.0, cy - 3.5, cx + 7.5, cy, 1.6, rgba, 0.0)
+    HostFfi.draw_line(h, cx + 7.5, cy, cx + 4.0, cy + 3.5, 1.6, rgba, 0.0)
+}
+
+/// 18x18 Preview window+magnifier icon matching `mdeditor-rs/src/viewer/files.rs`
+priv fn draw_preview_icon(h: u64, cx: f64, cy: f64, rgba: u32) needs { HostFfi } {
+    HostFfi.stroke_rect(h, cx - 7.5, cy - 6.0, 15.0, 12.0, 2.0, 1.5, rgba)
+    HostFfi.draw_line(h, cx - 7.0, cy - 2.5, cx + 7.0, cy - 2.5, 1.2, rgba, 0.0)
+    HostFfi.draw_arc(h, cx - 0.5, cy + 1.8, 2.8, 0.0, 6.283185, 1.4, rgba)
+    HostFfi.draw_line(h, cx + 1.6, cy + 3.8, cx + 4.0, cy + 6.0, 1.5, rgba, 0.0)
+}
+
+/// 14x14 Copy sheets icon for code blocks (hidden until hover)
+priv fn draw_copy_icon(h: u64, cx: f64, cy: f64, rgba: u32) needs { HostFfi } {
+    HostFfi.stroke_rect(h, cx - 5.0, cy - 2.0, 7.5, 8.5, 1.2, 1.3, rgba)
+    HostFfi.draw_line(h, cx - 2.0, cy - 5.5, cx + 5.0, cy - 5.5, 1.3, rgba, 0.0)
+    HostFfi.draw_line(h, cx + 5.0, cy - 5.5, cx + 5.0, cy + 3.0, 1.3, rgba, 0.0)
+    HostFfi.draw_line(h, cx - 2.0, cy - 5.5, cx - 2.0, cy - 2.5, 1.3, rgba, 0.0)
+}
+
+/// 14x14 Copied checkmark icon
+priv fn draw_check_icon(h: u64, cx: f64, cy: f64, rgba: u32) needs { HostFfi } {
+    HostFfi.draw_line(h, cx - 4.5, cy + 0.5, cx - 1.2, cy + 4.0, 1.8, rgba, 0.0)
+    HostFfi.draw_line(h, cx - 1.2, cy + 4.0, cx + 5.0, cy - 3.5, 1.8, rgba, 0.0)
+}
+
+/// 14x14 Task checkbox matching `mdeditor-rs` (checked fills `theme.accent` with checkmark in `theme.bg`).
+priv fn draw_checkbox_icon(h: u64, x: f64, y: f64, size: f64, checked: bool, theme: mdcore.Theme) needs { HostFfi } {
+    let s = 14.0 * (size / 16.0)
+    let top = y + (size * 1.3 - s) * 0.5
+    if checked {
+        HostFfi.fill_rect(h, x, top, s, s, 2.0, theme.accent.pack())
+        HostFfi.draw_line(h, x + s * 0.22, top + s * 0.52, x + s * 0.44, top + s * 0.74, 1.8, theme.bg.pack(), 0.0)
+        HostFfi.draw_line(h, x + s * 0.44, top + s * 0.74, x + s * 0.80, top + s * 0.26, 1.8, theme.bg.pack(), 0.0)
+    } else {
+        HostFfi.stroke_rect(h, x, top, s, s, 2.0, 1.2, theme.muted.pack())
+    }
+}
+
+/// Unordered list bullet cycling by depth (`•`, `◦`, `▪`) matching `mdeditor-rs`.
+priv fn draw_bullet_icon(h: u64, x: f64, y: f64, size: f64, depth: u64, rgba: u32) needs { HostFfi } {
+    let mid_y = y + size * 0.68
+    let cx = x + 10.0
+    match depth % 3u64 {
+        0u64 => HostFfi.fill_rect(h, cx - 2.5, mid_y - 2.5, 5.0, 5.0, 2.5, rgba),
+        1u64 => HostFfi.draw_arc(h, cx, mid_y, 2.6, 0.0, 6.283185, 1.2, rgba),
+        _ => HostFfi.fill_rect(h, cx - 2.4, mid_y - 2.4, 4.8, 4.8, 0.0, rgba),
+    }
+}
+
+/// 6-dot horizontal grip (2×3) for table column handles
+priv fn draw_col_grip(h: u64, cx: f64, cy: f64, rgba: u32) needs { HostFfi } {
+    for r in 0u64..2u64 {
+        for c in 0u64..3u64 {
+            HostFfi.fill_rect(h, cx - 6.0 + c.to_f64() * 5.0, cy - 2.5 + r.to_f64() * 4.5, 2.2, 2.2, 1.1, rgba)
+        }
+    }
+}
+
+/// 6-dot vertical grip (3×2) for table row handles
+priv fn draw_row_grip(h: u64, cx: f64, cy: f64, rgba: u32) needs { HostFfi } {
+    for r in 0u64..3u64 {
+        for c in 0u64..2u64 {
+            HostFfi.fill_rect(h, cx - 3.0 + c.to_f64() * 4.5, cy - 6.0 + r.to_f64() * 5.0, 2.2, 2.2, 1.1, rgba)
+        }
+    }
+}
+
+priv fn heading_font_size(level: u8, base: f64) -> f64 {
+    match level {
+        1u8 => base * 2.0,
+        2u8 => base * 1.5,
+        3u8 => base * 1.25,
+        4u8 => base * 1.0,
+        5u8 => base * 0.875,
+        _ => base * 0.85,
+    }
+}
+
+priv fn heading_weight(level: u8) -> u32 {
+    if level <= 2u8 { SPAN_BOLD } else { SPAN_SEMIBOLD }
+}
+
+priv fn callout_title(c: mdcore.Callout) -> str {
+    match c {
+        .Note => "Note",
+        .Tip => "Tip",
+        .Important => "Important",
+        .Warning => "Warning",
+        .Caution => "Caution",
+    }
+}
+
+priv fn align_to_u64(a: mdcore.Align) -> u64 {
+    match a {
+        .Center => 1u64,
+        .Right => 2u64,
+        _ => 0u64,
+    }
+}
+
+/// Compact table width matching `mdeditor-rs` (`(max_chars.clamp(5, 80) * 9 + 29) * cols`, capped at `col_w - 28`).
+priv fn compute_table_width(header: [mdcore.RichText], rows: [Vec<mdcore.RichText>], col_w: f64, zoom: f64) -> (f64, u64) {
+    let ncols = if header.len() > 0u64 { header.len() } else { 1u64 }
+    let max_chars: u64 = 5u64
+    for c in header {
+        let len = c.text.len()
+        if len > max_chars { max_chars = len }
+    }
+    for r in rows {
+        for c in r {
+            let len = c.text.len()
+            if len > max_chars { max_chars = len }
+        }
+    }
+    if max_chars > 80u64 { max_chars = 80u64 }
+    let ideal = ((max_chars.to_f64() * 9.0 + 29.0) * ncols.to_f64()) * zoom
+    let max_w = col_w - 28.0
+    let w = if ideal < max_w { ideal } else { max_w }
+    let min_w = ncols.to_f64() * 64.0 * zoom
+    let final_w = if w < min_w { if min_w < max_w { min_w } else { max_w } } else { w }
+    (final_w, ncols)
+}
+
+/// Register link hit rects for any RichText (paragraphs, headings, table cells, list items, quotes, footnotes).
+priv fn register_richtext_links(
+    host: u64,
+    mut hits: Vec<HitRect>,
+    rt: mdcore.RichText,
+    sp: [u8],
+    x: f64,
+    y: f64,
+    max_w: f64,
+    fsz: f64,
+    align: u64,
+) needs { HostFfi } {
+    if rt.links.is_empty() { return }
+    for lspan in rt.spans {
+        if lspan.link is .Some(lid) && lid.to_u64() < rt.links.len() {
+            HostFfi.text_caret(host, rt.text, sp, max_w, fsz, 0u64, align, lspan.start)
+            let lx0 = HostFfi.caret_x(host)
+            let ly0 = HostFfi.caret_y(host)
+            let lh = HostFfi.caret_h(host)
+            HostFfi.text_caret(host, rt.text, sp, max_w, fsz, 0u64, align, lspan.end)
+            let lx1 = HostFfi.caret_x(host)
+            let ly1 = HostFfi.caret_y(host)
+            if ly1 > ly0 + lh * 0.5 {
+                // Multi-line wrapped link: hit rect on first line to right edge + last line from left edge
+                let w0 = if max_w > lx0 { max_w - lx0 } else { 24.0 }
+                hits.push(HitRect { x: x + lx0, y: y + ly0, w: w0, h: lh, kind: .Link { target: rt.links[lid.to_u64()].clone() }, cursor: CUR_POINTER })
+                if lx1 > 4.0 {
+                    hits.push(HitRect { x, y: y + ly1, w: lx1, h: lh, kind: .Link { target: rt.links[lid.to_u64()].clone() }, cursor: CUR_POINTER })
+                }
+            } else {
+                let lw = if lx1 > lx0 { lx1 - lx0 } else { 24.0 }
+                hits.push(HitRect { x: x + lx0, y: y + ly0, w: lw, h: lh, kind: .Link { target: rt.links[lid.to_u64()].clone() }, cursor: CUR_POINTER })
+            }
+        }
+    }
+}
+
+/// Ensure virtualized row height/offset arrays are populated (O(1) lazy estimate at startup).
+pub fn ensure_row_layout(mut v: Viewer, tab_ix: u64, win_w: f64) needs { HostFfi } {
+    let _ = win_w
+    if tab_ix >= v.tabs.items.len() { return }
+    let zoom = v.prefs.zoom_scale()
+    let n = v.tabs.items[tab_ix].rows.items.len()
+    if v.tabs.items[tab_ix].row_heights.len() != n {
+        let hs: Vec<f64> = Vec.with_capacity<f64>(n)
+        let ys: Vec<f64> = Vec.with_capacity<f64>(n)
+        let y = CONTENT_PAD_TOP
+        let est_h = 36.0 * zoom
+        for _ in 0u64..n {
+            ys.push(y)
+            hs.push(est_h)
+            y = y + est_h
+        }
+        v.tabs.items[tab_ix].row_heights = move hs
+        v.tabs.items[tab_ix].row_y = move ys
+        v.tabs.items[tab_ix].content_h = y + 80.0
+    }
+}
+
+/// Draw a single block (used both for top-level `.Block` rows and nested quote/list/footnote blocks).
+priv fn draw_block(
+    host: u64,
+    mut graphics: GraphicsCache,
+    mut hits: Vec<HitRect>,
+    mut text_hits: Vec<TextHit>,
+    blk: mdcore.Block,
+    block_ix: u64,
+    move key_prefix: Vec<u64>,
+    sel: Option<mdcore.DocSelection>,
+    base_dir: str,
+    x: f64,
+    y: f64,
+    col_w: f64,
+    base_fs: f64,
+    zoom: f64,
+    theme: mdcore.Theme,
+    copied_code: Option<u64>,
+    code_hscroll: f64,
+    hover_x: f64,
+    hover_y: f64,
+    depth: u64,
+    completed: bool,
+    src_hint: u64,
+) -> f64 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, HostFfi } {
+    let empty_spans: [u8; 0] = []
+    match blk {
+        .Heading { level, text, .. } => {
+            let top_pad = if depth == 0u64 { 12.0 } else { 0.0 }
+            let fsz = heading_font_size(level, base_fs)
+            let wt = heading_weight(level)
+            let col = if level >= 6u8 { theme.muted.pack() } else { theme.fg.pack() }
+            let skey = mdcore.SelKey { path: key_prefix }
+            let sr: Option<mdcore.ByteRange> = if sel is .Some(s) { s.range_for(skey, text.text.len()) } else { .None }
+            let sp = pack_richtext_spans_ex(text, theme, sr, wt, completed)
+            let h = HostFfi.text_draw(host, x, y + top_pad, text.text, sp.view_of(), col_w, fsz, 0u64, 0u64, col)
+            text_hits.push(TextHit { key: move skey, x, y: y + top_pad, w: col_w, h, text: text.text.clone(), font_size: fsz, is_mono: false, align: 0u64, base_offset: 0u64 })
+            register_richtext_links(host, mut hits, text, sp.view_of(), x, y + top_pad, col_w, fsz, 0u64)
+            let bot_pad = if level <= 2u8 { 9.0 } else { 4.0 }
+            top_pad + h + bot_pad + (if depth == 0u64 { 12.0 } else { 4.0 })
+        }
+        .Paragraph { text } => {
+            let skey = mdcore.SelKey { path: key_prefix }
+            let sr: Option<mdcore.ByteRange> = if sel is .Some(s) { s.range_for(skey, text.text.len()) } else { .None }
+            let sp = pack_richtext_spans_ex(text, theme, sr, 0u32, completed)
+            let base_col = if completed { theme.muted.pack() } else { theme.fg.pack() }
+            let h = HostFfi.text_draw(host, x, y, text.text, sp.view_of(), col_w, base_fs, 0u64, 0u64, base_col)
+            text_hits.push(TextHit { key: move skey, x, y, w: col_w, h, text: text.text.clone(), font_size: base_fs, is_mono: false, align: 0u64, base_offset: 0u64 })
+            register_richtext_links(host, mut hits, text, sp.view_of(), x, y, col_w, base_fs, 0u64)
+            h + (if depth == 0u64 { 16.0 } else { 4.0 })
+        }
+        .Images { images } => {
+            // Horizontal flex_wrap with 8px gap (matching mdeditor-rs so badges flow side-by-side!)
+            let cx = x
+            let cy = y
+            let row_h: f64 = 0.0
+            for img in images {
+                let info_opt: Option<(u64, u32, u32)> = if is_remote_url(img.url) {
+                    graphics.ensure_remote_image(host, img.url)
+                } else {
+                    let full = resolve_local_image_path(img.url, base_dir)
+                    graphics.ensure_local_image(host, full)
+                }
+                if info_opt is .Some(info) {
+                    let iw = info.1.to_f64() * zoom
+                    let ih = info.2.to_f64() * zoom
+                    let scale = if iw > col_w && iw > 0.0 { col_w / iw } else { 1.0 }
+                    let dw = iw * scale
+                    let dh = ih * scale
+                    if cx > x && (cx - x) + dw > col_w {
+                        cx = x
+                        cy = cy + row_h + 8.0
+                        row_h = 0.0
+                    }
+                    HostFfi.image_draw(host, info.0, cx, cy, dw, dh)
+                    if img.link is .Some(link_url) {
+                        hits.push(HitRect { x: cx, y: cy, w: dw, h: dh, kind: .Link { target: .Url(link_url.clone()) }, cursor: CUR_POINTER })
+                    }
+                    cx = cx + dw + 8.0
+                    if dh > row_h { row_h = dh }
+                } else {
+                    let lbl = if img.alt.is_empty() { "[image]" } else { "[image: ${img.alt}]" }
+                    HostFfi.text_measure(host, lbl, empty_spans, col_w, base_fs, 0u64, 0u64)
+                    let dw = HostFfi.text_last_w(host)
+                    let dh = HostFfi.text_last_h(host)
+                    if cx > x && (cx - x) + dw > col_w {
+                        cx = x
+                        cy = cy + row_h + 8.0
+                        row_h = 0.0
+                    }
+                    let lcol = if img.link.is_some() { theme.link.pack() } else { theme.muted.pack() }
+                    let _ = HostFfi.text_draw(host, cx, cy, lbl, empty_spans, col_w, base_fs, 0u64, 0u64, lcol)
+                    if img.link is .Some(link_url) {
+                        hits.push(HitRect { x: cx, y: cy, w: dw, h: dh, kind: .Link { target: .Url(link_url.clone()) }, cursor: CUR_POINTER })
+                    }
+                    cx = cx + dw + 8.0
+                    if dh > row_h { row_h = dh }
+                }
+            }
+            (cy - y) + row_h + 16.0
+        }
+        .Code { lang, code, highlights } => {
+            // Exact Rust code block: bg=code_bg, r=6, NO border, px=16, py=16, mono 13.5*zoom,
+            // lang label top-right fading to hover Copy icon button (22x22)!
+            let cfs = 13.5 * zoom
+            let skey = mdcore.SelKey { path: key_prefix }
+            let sr: Option<mdcore.ByteRange> = if sel is .Some(s) { s.range_for(skey, code.len()) } else { .None }
+            let sp = pack_code_spans(highlights.view_of(), 0u64, code.len(), theme, sr)
+            HostFfi.text_measure(host, code, sp.view_of(), -1.0, cfs, 1u64, 0u64)
+            let th = HostFfi.text_last_h(host)
+            let box_h = th + 32.0
+            HostFfi.fill_rect(host, x, y, col_w, box_h, 6.0, theme.code_bg.pack())
+
+            let hovered = hover_x >= x && hover_x <= x + col_w && hover_y >= y && hover_y <= y + box_h
+            let is_copied = copied_code == .Some(block_ix)
+
+            HostFfi.clip_push(host, x + 16.0, y + 16.0, col_w - 32.0, th + 6.0)
+            let _ = HostFfi.text_draw(host, x + 16.0 - code_hscroll, y + 16.0, code, sp.view_of(), -1.0, cfs, 1u64, 0u64, theme.fg.pack())
+            HostFfi.clip_pop(host)
+            text_hits.push(TextHit { key: move skey, x: x + 16.0 - code_hscroll, y: y + 16.0, w: col_w - 32.0, h: th, text: code.clone(), font_size: cfs, is_mono: true, align: 0u64, base_offset: 0u64 })
+
+            if hovered || is_copied {
+                let bx = x + col_w - 28.0
+                let by = y + 4.0
+                let btn_hov = hover_x >= bx && hover_x <= bx + 22.0 && hover_y >= by && hover_y <= by + 22.0
+                if btn_hov { HostFfi.fill_rect(host, bx, by, 22.0, 22.0, 3.0, theme.hover.pack()) }
+                if is_copied {
+                    draw_check_icon(host, bx + 11.0, by + 11.0, theme.tip.pack())
+                } else {
+                    draw_copy_icon(host, bx + 11.0, by + 11.0, theme.muted.pack())
+                }
+                hits.push(HitRect { x: bx, y: by, w: 22.0, h: 22.0, kind: .CodeCopy { block: block_ix }, cursor: CUR_POINTER })
+            } else if !lang.is_empty() {
+                let _ = HostFfi.text_draw(host, x + col_w - 168.0, y + 4.0, lang, empty_spans, 160.0, 12.0 * zoom, 1u64, 2u64, theme.muted.pack())
+            }
+            box_h + 16.0
+        }
+        .Quote { callout, blocks } => {
+            let is_callout = callout.is_some()
+            let bar_col = if callout is .Some(c) { theme.callout(c).pack() } else { theme.accent.pack() }
+            let bar_w = if is_callout { 4.0 } else { 2.0 }
+            let pl = if is_callout { 16.0 } else { 11.0 }
+            let cy = y + (if is_callout { 4.0 } else { 0.0 })
+            if callout is .Some(c) {
+                let title = callout_title(c)
+                let sp = std.bytes.Bytes.with_capacity(24u64)
+                push_span_rec(mut sp, 0u64, title.len(), bar_col, 0u32, SPAN_SEMIBOLD)
+                let th = HostFfi.text_draw(host, x + pl, cy, title, sp.view_of(), col_w - pl, base_fs, 0u64, 0u64, bar_col)
+                cy = cy + th + 6.0
+            }
+            for qi in 0u64..blocks.len() {
+                let cp = key_prefix.clone()
+                cp.push(qi)
+                let bh = draw_block(host, mut graphics, mut hits, mut text_hits, blocks[qi], block_ix, move cp, sel, base_dir, x + pl, cy, col_w - pl, base_fs, zoom, theme, copied_code, 0.0, hover_x, hover_y, depth + 1u64, completed, src_hint)
+                cy = cy + bh + (if qi + 1u64 < blocks.len() { 8.0 } else { 0.0 })
+            }
+            let bar_h = (cy - y) + (if is_callout { 4.0 } else { 0.0 })
+            HostFfi.fill_rect(host, x, y, bar_w, bar_h, 1.0, bar_col)
+            bar_h + (if depth == 0u64 { 16.0 } else { 4.0 })
+        }
+        .List { start, items } => {
+            let cy = y
+            for li in 0u64..items.len() {
+                let it = items[li]
+                let item_done = it.checked == .Some(true)
+                if it.checked is .Some(chk) {
+                    draw_checkbox_icon(host, x + 2.0, cy, base_fs, chk, theme)
+                    hits.push(HitRect { x, y: cy, w: 22.0, h: base_fs * 1.5, kind: .Checkbox { src_offset: src_hint }, cursor: CUR_POINTER })
+                } else if start is .Some(s) {
+                    let _ = HostFfi.text_draw(host, x, cy, "${s + li}.", empty_spans, 22.0, base_fs, 0u64, 2u64, theme.muted.pack())
+                } else {
+                    draw_bullet_icon(host, x, cy, base_fs, depth, theme.muted.pack())
+                }
+                for bi in 0u64..it.blocks.len() {
+                    let cp = key_prefix.clone()
+                    cp.push(li)
+                    cp.push(bi)
+                    let bh = draw_block(host, mut graphics, mut hits, mut text_hits, it.blocks[bi], block_ix, move cp, sel, base_dir, x + 26.0, cy, col_w - 26.0, base_fs, zoom, theme, copied_code, 0.0, hover_x, hover_y, depth + 1u64, completed || item_done, src_hint)
+                    cy = cy + bh
+                }
+                cy = cy + 4.0
+            }
+            (cy - y) + (if depth == 0u64 { 12.0 } else { 0.0 })
+        }
+        .Footnote { label, blocks } => {
+            // Exact Rust footnote: 14px*zoom, theme.muted, NO divider line
+            let ffs = 14.0 * zoom
+            let _ = HostFfi.text_draw(host, x, y, "[${label}]", empty_spans, 40.0, ffs, 0u64, 0u64, theme.muted.pack())
+            let cy = y
+            for fi in 0u64..blocks.len() {
+                let cp = key_prefix.clone()
+                cp.push(fi)
+                let bh = draw_block(host, mut graphics, mut hits, mut text_hits, blocks[fi], block_ix, move cp, sel, base_dir, x + 44.0, cy, col_w - 44.0, ffs, zoom, theme, copied_code, 0.0, hover_x, hover_y, depth + 1u64, false, src_hint)
+                cy = cy + bh
+            }
+            (cy - y) + 12.0
+        }
+        .Math { tex } => {
+            // Exact Rust display math: floats directly on theme.bg (no shaded card!)
+            let fsz = (base_fs * 1.2).to_f32()
+            let (mw, mh, ok) = graphics.ensure_math(tex, fsz)
+            if ok && mh > 0.0 && mw > 0.0 {
+                let ox = x + (if col_w > mw { (col_w - mw) * 0.5 } else { 0.0 })
+                let _ = graphics.draw_math(host, tex, fsz, ox, y + 6.0, theme.fg.pack())
+                return mh + 24.0
+            }
+            let uni = mdcore.latex_to_unicode(tex)
+            let th = HostFfi.text_draw(host, x, y + 6.0, uni.text, empty_spans, col_w, base_fs * 1.1, 0u64, 1u64, theme.fg.pack())
+            th + 22.0
+        }
+        .Mermaid { src } => {
+            // Exact Rust mermaid: floats directly on theme.bg (no shaded card unless error!)
+            let (mw, mh, ok) = graphics.ensure_mermaid(src, theme.dark)
+            if ok && mh > 0.0 && mw > 0.0 {
+                let sc = if mw * zoom > col_w { col_w / mw } else { zoom }
+                let dw = mw * sc
+                let dh = mh * sc
+                let ox = x + (col_w - dw) * 0.5
+                let _ = graphics.draw_mermaid(host, src, theme.dark, ox, y + 4.0, sc)
+                return dh + 20.0
+            }
+            let box_h = base_fs * 3.5 + 24.0
+            HostFfi.fill_rect(host, x, y, col_w, box_h, 6.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(host, x + 12.0, y + 8.0, "Mermaid diagram error", empty_spans, col_w - 24.0, base_fs * 0.85, 0u64, 0u64, theme.caution.pack())
+            let _ = HostFfi.text_draw(host, x + 12.0, y + 28.0, src, empty_spans, col_w - 24.0, base_fs * 0.82, 1u64, 0u64, theme.muted.pack())
+            box_h + 16.0
+        }
+        .Rule => {
+            HostFfi.draw_line(host, x, y + 12.0, x + col_w, y + 12.0, 1.0, theme.border.pack(), 0.0)
+            28.0
+        }
+        _ => 0.0,
+    }
+}
+
+/// Draw the empty state when 0 tabs are open (exact `mdeditor-rs` parity).
+priv fn draw_empty_state(v: Viewer, win_w: f64, win_h: f64) needs { HostFfi } {
+    let h = v.host
+    let theme = v.theme
+    let empty_spans: [u8; 0] = []
+    let mid_y = TOOLBAR_H + (win_h - TOOLBAR_H) * 0.46
+
+    let sp = std.bytes.Bytes.with_capacity(24u64)
+    push_span_rec(mut sp, 0u64, 8u64, theme.muted.pack(), 0u32, SPAN_SEMIBOLD)
+    let _ = HostFfi.text_draw(h, 0.0, mid_y - 26.0, "mdeditor", sp.view_of(), win_w, 20.0, 0u64, 1u64, theme.muted.pack())
+
+    let open_k = mdcore.format_stroke_label(v.prefs.effective_binding("ctrl-o"))
+    let new_k = mdcore.format_stroke_label(v.prefs.effective_binding("ctrl-n"))
+    let hint = "Drop a Markdown file here, press ${open_k} to open, or ${new_k} to create"
+    let _ = HostFfi.text_draw(h, 24.0, mid_y + 8.0, hint, empty_spans, win_w - 48.0, 16.0, 0u64, 1u64, theme.muted.pack())
+}
+
+/// Draw the exact `mdeditor-rs` 34px tab bar & toolbar (flush tabs, no `+` button, Vim inline text, Settings, Mode button far-right with tooltip).
+priv fn draw_toolbar(mut v: Viewer, win_w: f64) needs { HostFfi } {
+    let h = v.host
+    let theme = v.theme
+    let empty_spans: [u8; 0] = []
+    let has_tabs = v.tabs.items.len() > 0u64
+
+    HostFfi.fill_rect(h, 0.0, 0.0, win_w, TOOLBAR_H, 0.0, theme.bar_bg.pack())
+    HostFfi.draw_line(h, 0.0, TOOLBAR_H - 0.5, win_w, TOOLBAR_H - 0.5, 1.0, theme.border.pack(), 0.0)
+
+    let right_x = win_w
+    let mode_tooltip: Option<(f64, str)> = .None
+
+    // 1. Far-right Mode Switch button (38×34, border_l_1, only when a tab is open)
+    if has_tabs {
+        right_x = right_x - 38.0
+        let is_source = v.tabs.items[v.tabs.active].mode is .Source
+        let mhover = v.hover_x >= right_x && v.hover_x <= right_x + 38.0 && v.hover_y >= 0.0 && v.hover_y < TOOLBAR_H
+        if mhover {
+            HostFfi.fill_rect(h, right_x, 0.0, 38.0, TOOLBAR_H - 1.0, 0.0, theme.hover.pack())
+            let k_lbl = mdcore.format_stroke_label(v.prefs.effective_binding("ctrl-e"))
+            let tip = if is_source { "Show Preview  ${k_lbl}" } else { "Show Source  ${k_lbl}" }
+            mode_tooltip = .Some((right_x, move tip))
+        }
+        HostFfi.draw_line(h, right_x + 0.5, 0.0, right_x + 0.5, TOOLBAR_H - 1.0, 1.0, theme.border.pack(), 0.0)
+        if is_source {
+            draw_preview_icon(h, right_x + 19.0, TOOLBAR_H * 0.5, theme.fg.pack())
+        } else {
+            draw_source_icon(h, right_x + 19.0, TOOLBAR_H * 0.5, theme.fg.pack())
+        }
+        v.hits.push(HitRect { x: right_x, y: 0.0, w: 38.0, h: TOOLBAR_H, kind: .BtnToggleMode, cursor: CUR_POINTER })
+    }
+
+    // 2. Settings button (38×34, hidden when narrow & tabs exist)
+    if !has_tabs || win_w >= 320.0 {
+        right_x = right_x - 38.0
+        let ghover = v.hover_x >= right_x && v.hover_x <= right_x + 38.0 && v.hover_y >= 0.0 && v.hover_y < TOOLBAR_H
+        if ghover {
+            HostFfi.fill_rect(h, right_x, 0.0, 38.0, TOOLBAR_H - 1.0, 0.0, theme.hover.pack())
+        }
+        draw_gear_icon(h, right_x + 19.0, TOOLBAR_H * 0.5, theme.fg.pack())
+        v.hits.push(HitRect { x: right_x, y: 0.0, w: 38.0, h: TOOLBAR_H, kind: .BtnSettings, cursor: CUR_POINTER })
+    }
+
+    // 3. Vim mode / inline Ex command label (plain theme.link text, NO pill!)
+    if v.prefs.vim_mode && has_tabs {
+        let vlbl = v.tabs.items[v.tabs.active].vim.toolbar_label()
+        HostFfi.text_measure(h, vlbl, empty_spans, -1.0, 12.0, 0u64, 0u64)
+        let vw = HostFfi.text_last_w(h) + 16.0
+        right_x = right_x - vw
+        let _ = HostFfi.text_draw(h, right_x + 8.0, 9.0, vlbl, empty_spans, vw - 8.0, 12.0, 0u64, 0u64, theme.link.pack())
+    }
+
+    // 4. Flush full-height scrollable tab strip (border_r_1 dividers, natural width, inline dirty ●)
+    let tabs_end_x = right_x
+    // Compute tab widths and auto-scroll `v.tab_scroll_x` to keep active tab visible
+    let widths: Vec<f64> = Vec.with_capacity<f64>(v.tabs.items.len())
+    let active_x0: f64 = 0.0
+    let active_x1: f64 = 0.0
+    let cur_x: f64 = 0.0
+    for i in 0u64..v.tabs.items.len() {
+        let dirty = v.tabs.items[i].is_dirty()
+        let trunc = mdcore.truncate_tab_title(v.tabs.items[i].title, v.prefs.tab_title_limit)
+        HostFfi.text_measure(h, trunc, empty_spans, -1.0, 14.0, 0u64, 0u64)
+        let tw = HostFfi.text_last_w(h) + 12.0 + 4.0 + 22.0 + (if dirty { 14.0 } else { 0.0 })
+        widths.push(tw)
+        if i == v.tabs.active {
+            active_x0 = cur_x
+            active_x1 = cur_x + tw
+        }
+        cur_x = cur_x + tw
+    }
+    if cur_x <= tabs_end_x {
+        v.tab_scroll_x = 0.0
+    } else {
+        if active_x0 < v.tab_scroll_x { v.tab_scroll_x = active_x0 }
+        if active_x1 > v.tab_scroll_x + tabs_end_x { v.tab_scroll_x = active_x1 - tabs_end_x }
+        if v.tab_scroll_x < 0.0 { v.tab_scroll_x = 0.0 }
+    }
+
+    HostFfi.clip_push(h, 0.0, 0.0, tabs_end_x, TOOLBAR_H)
+    let tx: f64 = -v.tab_scroll_x
+    for i in 0u64..v.tabs.items.len() {
+        let tw = widths[i]
+        let active = i == v.tabs.active
+        let dirty = v.tabs.items[i].is_dirty()
+        let trunc = mdcore.truncate_tab_title(v.tabs.items[i].title, v.prefs.tab_title_limit)
+        let tab_hov = v.hover_x >= tx && v.hover_x < tx + tw && v.hover_y >= 0.0 && v.hover_y < TOOLBAR_H && v.hover_x < tabs_end_x
+
+        let tab_bg = if active {
+            theme.bg.pack()
+        } else if tab_hov {
+            theme.hover.pack()
+        } else {
+            theme.bar_bg.pack()
+        }
+        HostFfi.fill_rect(h, tx, 0.0, tw, if active { TOOLBAR_H } else { TOOLBAR_H - 1.0 }, 0.0, tab_bg)
+        HostFfi.draw_line(h, tx + tw - 0.5, 0.0, tx + tw - 0.5, TOOLBAR_H - 1.0, 1.0, theme.border.pack(), 0.0)
+
+        let text_x = tx + 12.0
+        if dirty {
+            HostFfi.fill_rect(h, text_x, 14.0, 6.0, 6.0, 3.0, theme.link.pack())
+            text_x = text_x + 12.0
+        }
+        let _ = HostFfi.text_draw(h, text_x, 7.0, trunc, empty_spans, tw - 30.0, 14.0, 0u64, 0u64, if active { theme.fg.pack() } else { theme.muted.pack() })
+
+        // 18×18 close × button with hover highlight
+        let cx = tx + tw - 22.0
+        let cy = 8.0
+        let close_hov = v.hover_x >= cx && v.hover_x <= cx + 18.0 && v.hover_y >= cy && v.hover_y <= cy + 18.0 && v.hover_x < tabs_end_x
+        if close_hov {
+            HostFfi.fill_rect(h, cx, cy, 18.0, 18.0, 3.0, theme.hover.pack())
+        }
+        let xcol = if close_hov { theme.fg.pack() } else { theme.muted.pack() }
+        HostFfi.draw_line(h, cx + 5.5, cy + 5.5, cx + 12.5, cy + 12.5, 1.4, xcol, 0.0)
+        HostFfi.draw_line(h, cx + 12.5, cy + 5.5, cx + 5.5, cy + 12.5, 1.4, xcol, 0.0)
+
+        if tx + tw > 0.0 && tx < tabs_end_x {
+            v.hits.push(HitRect { x: tx, y: 0.0, w: tw - 24.0, h: TOOLBAR_H, kind: .TabSelect { index: i }, cursor: CUR_POINTER })
+            v.hits.push(HitRect { x: cx, y: cy, w: 18.0, h: 18.0, kind: .TabClose { index: i }, cursor: CUR_POINTER })
+        }
+        tx = tx + tw
+    }
+    HostFfi.clip_pop(h)
+
+    // Mode button hover tooltip (`hint_box`)
+    if mode_tooltip is .Some(mt) {
+        HostFfi.text_measure(h, mt.1, empty_spans, -1.0, 13.0, 0u64, 0u64)
+        let tw = HostFfi.text_last_w(h) + 16.0
+        let tip_x = win_w - tw - 6.0
+        HostFfi.fill_rect(h, tip_x, TOOLBAR_H + 4.0, tw, 26.0, 6.0, theme.bar_bg.pack())
+        HostFfi.stroke_rect(h, tip_x, TOOLBAR_H + 4.0, tw, 26.0, 6.0, 1.0, theme.border.pack())
+        let _ = HostFfi.text_draw(h, tip_x + 8.0, TOOLBAR_H + 8.0, mt.1, empty_spans, tw - 16.0, 13.0, 0u64, 0u64, theme.fg.pack())
+    }
+
+    // 1-second hover tooltip showing full file path on hovered tab
+    if v.hover_tab is .Some(hi) && hi < v.tabs.items.len() {
+        let now_ms = HostFfi.now_ns().to_f64() / 1000000.0
+        if now_ms - v.hover_tab_since_ms >= 1000.0 {
+            v.hover_tooltip_shown = true
+            if v.tabs.items[hi].path is .Some(full_path) {
+                HostFfi.text_measure(h, full_path, empty_spans, -1.0, 12.5, 0u64, 0u64)
+                let tip_w = HostFfi.text_last_w(h) + 16.0
+                let tip_x = if v.hover_x + tip_w + 8.0 > win_w { win_w - tip_w - 8.0 } else { v.hover_x }
+                HostFfi.fill_rect(h, tip_x, TOOLBAR_H + 4.0, tip_w, 26.0, 6.0, theme.bar_bg.pack())
+                HostFfi.stroke_rect(h, tip_x, TOOLBAR_H + 4.0, tip_w, 26.0, 6.0, 1.0, theme.border.pack())
+                let _ = HostFfi.text_draw(h, tip_x + 8.0, TOOLBAR_H + 8.0, full_path, empty_spans, tip_w - 16.0, 12.5, 0u64, 0u64, theme.fg.pack())
+            }
+        }
+    }
+}
+
+/// Draw persistent per-tab notice banner below toolbar if present; returns extra Y height consumed.
+priv fn draw_notice_banner(mut v: Viewer, win_w: f64) -> f64 needs { HostFfi } {
+    if v.tabs.items.is_empty() { return 0.0 }
+    let ti = v.tabs.active
+    let .Some(msg) = v.tabs.items[ti].notice else { return 0.0 }
+    let h = v.host
+    let theme = v.theme
+    let empty_spans: [u8; 0] = []
+    let bh: f64 = 28.0
+    HostFfi.fill_rect(h, 0.0, TOOLBAR_H, win_w, bh, 0.0, theme.bar_bg.pack())
+    HostFfi.draw_line(h, 0.0, TOOLBAR_H + bh - 0.5, win_w, TOOLBAR_H + bh - 0.5, 1.0, theme.border.pack(), 0.0)
+    let _ = HostFfi.text_draw(h, 12.0, TOOLBAR_H + 5.0, msg, empty_spans, win_w - 92.0, 13.5, 0u64, 0u64, theme.caution.pack())
+    let dx = win_w - 72.0
+    let dhov = v.hover_x >= dx && v.hover_x <= win_w - 8.0 && v.hover_y >= TOOLBAR_H && v.hover_y <= TOOLBAR_H + bh
+    if dhov { HostFfi.fill_rect(h, dx, TOOLBAR_H + 3.0, 64.0, 22.0, 4.0, theme.hover.pack()) }
+    let _ = HostFfi.text_draw(h, dx, TOOLBAR_H + 5.0, "Dismiss", empty_spans, 64.0, 13.0, 0u64, 1u64, theme.link.pack())
+    v.hits.push(HitRect { x: dx, y: TOOLBAR_H, w: 68.0, h: bh, kind: .NoticeDismiss, cursor: CUR_POINTER })
+    bh
+}
+
+/// Draw the Preview view (exact `mdeditor-rs` typography, seamless live editing, table cells/grid, scrollbar).
+priv fn draw_preview(mut v: Viewer, win_w: f64, win_h: f64, vp_top: f64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, HostFfi } {
+    if v.tabs.items.is_empty() { return }
+    let ti = v.tabs.active
+    let h = v.host
+    let theme = v.theme
+    let empty_spans: [u8; 0] = []
+    let vp_h = win_h - vp_top
+    if vp_h <= 0.0 { return }
+
+    let vim_gutter: f64 = if v.prefs.vim_mode && v.tabs.items[ti].buf.is_some() { 32.0 } else { 0.0 }
+    let avail_w = win_w - CONTENT_PAD_X * 2.0 - vim_gutter
+    let col_w = if avail_w > CONTENT_MAX_W { CONTENT_MAX_W } else if avail_w < 200.0 { 200.0 } else { avail_w }
+    let col_x = (win_w - col_w) * 0.5 + vim_gutter * 0.5
+    let zoom = v.prefs.zoom_scale()
+    let base_fs = 16.0 * zoom
+
+    ensure_row_layout(mut v, ti, win_w)
+
+    HostFfi.clip_push(h, 0.0, vp_top, win_w, vp_h)
+
+    // Empty document (e.g. newly created Untitled.md draft with active live caret)
+    if v.tabs.items[ti].rows.items.is_empty() {
+        let txt = v.tabs.items[ti].source_text()
+        if txt.is_empty() {
+            if v.tabs.items[ti].live.is_some() {
+                HostFfi.fill_rect(h, col_x, vp_top + CONTENT_PAD_TOP, 2.0, base_fs * 1.4, 0.0, theme.accent.pack())
+            } else {
+                let _ = HostFfi.text_draw(h, col_x, vp_top + CONTENT_PAD_TOP, "Start typing...", empty_spans, col_w, base_fs, 0u64, 0u64, theme.muted.pack())
+            }
+        }
+        HostFfi.clip_pop(h)
+        return
+    }
+
+    let scroll_y = v.tabs.items[ti].scroll_y
+    let n_rows = v.tabs.items[ti].rows.items.len()
+    let now_ms = HostFfi.now_ns().to_f64() / 1000000.0
+    let copied_block: Option<u64> = if v.tabs.items[ti].copied_code_until_ms > now_ms {
+        v.tabs.items[ti].copied_code_block
+    } else {
+        .None
+    }
+
+    let lo: u64 = 0u64
+    let hi: u64 = n_rows
+    let target_top = if scroll_y > 400.0 { scroll_y - 400.0 } else { 0.0 }
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if v.tabs.items[ti].row_y[mid] <= target_top { lo = mid } else { hi = mid }
+    }
+
+    let cur_y = v.tabs.items[ti].row_y[lo]
+    let height_changed = false
+    let reveal_caret_y: Option<(f64, f64)> = .None
+
+    for ri in lo..n_rows {
+        let screen_y = vp_top + cur_y - scroll_y
+        if screen_y > win_h + 60.0 { break }
+
+        let rk = v.tabs.items[ti].rows.items[ri]
+        let bi = rk.block_index()
+        let src_start = if bi < v.tabs.items[ti].doc.starts.len() { v.tabs.items[ti].doc.starts[bi] } else { 0u64 }
+        let src_end = if bi < v.tabs.items[ti].doc.ends.len() { v.tabs.items[ti].doc.ends[bi] } else { src_start }
+
+        // Vim relative line number gutter in Preview when Vim mode + buffer active
+        if vim_gutter > 0.0 && v.tabs.items[ti].buf is .Some(b) {
+            let row_ln = b.line_at_offset(src_start)
+            let cur_ln = b.line_at_offset(v.tabs.items[ti].caret)
+            let diff = if row_ln == cur_ln { row_ln + 1u64 } else if row_ln > cur_ln { row_ln - cur_ln } else { cur_ln - row_ln }
+            let gx = if col_x > 40.0 { col_x - 38.0 } else { 2.0 }
+            let _ = HostFfi.text_draw(h, gx, screen_y + 2.0, "${diff}", empty_spans, 30.0, base_fs * 0.78, 1u64, 2u64, if row_ln == cur_ln { theme.accent.pack() } else { theme.muted.pack() })
+        }
+
+        let is_live_row = v.tabs.items[ti].live is .Some(lv) && lv.row == ri && lv.table_cell.is_none() && !lv.trailing
+        let drawn_h: f64 = 0.0
+
+        if is_live_row {
+            if v.tabs.items[ti].live is .Some(lv) && v.tabs.items[ti].buf is .Some(buf) {
+                let st = buf.clamp_boundary(lv.src_start)
+                let en = buf.clamp_boundary(lv.src_end)
+                let src = if st <= en { buf.text[st..en].clone() } else { "" }
+                let rel_a = if v.tabs.items[ti].anchor >= st { v.tabs.items[ti].anchor - st } else { 0u64 }
+                let rel_h = if v.tabs.items[ti].caret >= st { v.tabs.items[ti].caret - st } else { 0u64 }
+                let clo = if rel_a <= rel_h { rel_a } else { rel_h }
+                let chi = if rel_a <= rel_h { rel_h } else { rel_a }
+                let is_vim_visual = v.prefs.vim_mode && (v.tabs.items[ti].vim.mode is .VisualChar | .VisualLine | .VisualBlock)
+
+                if lv.in_code_fence {
+                    // Seamless Rust code block editing (body only, no fence lines, no extra border!)
+                    let cfs = 13.5 * zoom
+                    let lang = match v.tabs.items[ti].doc.blocks[bi] { .Code { lang: l, .. } => l.clone(), _ => "" }
+                    let cdt = mdcore.build_code_display_text(src)
+                    let hls = mdcore.highlight(lang, cdt.display)
+                    let d_lo = cdt.src_to_disp(clo)
+                    let d_hi = cdt.src_to_disp(chi)
+                    let d_caret = cdt.src_to_disp(rel_h)
+                    let sel_r: Option<mdcore.ByteRange> = if d_lo < d_hi { .Some(mdcore.ByteRange { start: d_lo, end: d_hi }) } else { .None }
+                    let sp = pack_code_spans(hls.view_of(), 0u64, cdt.display.len(), theme, sel_r)
+                    HostFfi.text_measure(h, cdt.display, sp.view_of(), -1.0, cfs, 1u64, 0u64)
+                    let th = HostFfi.text_last_h(h)
+                    let box_h = (if th < cfs * 1.5 { cfs * 1.5 } else { th }) + 32.0
+                    HostFfi.fill_rect(h, col_x, screen_y, col_w, box_h, 6.0, theme.code_bg.pack())
+                    let _ = HostFfi.text_draw(h, col_x + 16.0, screen_y + 16.0, cdt.display, sp.view_of(), -1.0, cfs, 1u64, 0u64, theme.fg.pack())
+                    HostFfi.text_caret(h, cdt.display, sp.view_of(), -1.0, cfs, 1u64, 0u64, d_caret)
+                    let cx = col_x + 16.0 + HostFfi.caret_x(h)
+                    let cy = screen_y + 16.0 + HostFfi.caret_y(h)
+                    let ch = HostFfi.caret_h(h)
+                    HostFfi.fill_rect(h, cx, cy, 2.0, ch, 0.0, theme.accent.pack())
+                    reveal_caret_y = .Some((cy, cy + ch))
+                    drawn_h = box_h + 16.0
+                    v.hits.push(HitRect { x: col_x, y: screen_y, w: col_w, h: drawn_h, kind: .PreviewBlock { row: ri, block: bi, src_start: st, src_end: en }, cursor: CUR_TEXT })
+                    v.text_hits.push(TextHit { key: mdcore.SelKey { path: [bi] }, x: col_x + 16.0, y: screen_y + 16.0, w: col_w - 32.0, h: th, text: cdt.display, font_size: cfs, is_mono: true, align: 0u64, base_offset: 0u64 })
+                } else {
+                    // Completely seamless borderless WYSIWYG live row (matching mdeditor-rs!)
+                    let dt = mdcore.build_display_text_ex(src, clo, chi, !is_vim_visual, lv.list_prefix_len, false)
+                    let (fsz, wt, top_pad, bot_pad): (f64, u32, f64, f64) = match v.tabs.items[ti].doc.blocks[bi] {
+                        .Heading { level, .. } => (heading_font_size(level, base_fs), heading_weight(level), 12.0, if level <= 2u8 { 21.0 } else { 16.0 }),
+                        _ => (base_fs, 0u32, 0.0, 16.0),
+                    }
+                    let d_lo = dt.src_to_disp(clo)
+                    let d_hi = dt.src_to_disp(chi)
+                    let d_caret = dt.src_to_disp(rel_h)
+                    let sp = pack_display_spans(dt, theme, d_lo, d_hi, wt)
+                    let text_x = col_x
+                    let text_w = col_w
+                    // Preserve list gutter bullet/checkbox if live-editing a list item with hidden prefix
+                    if lv.list_prefix_len > 0u64 && rk is .ListItem { item, .. } {
+                        if v.tabs.items[ti].doc.blocks[bi] is .List { start, items } && item < items.len() {
+                            if items[item].checked is .Some(chk) {
+                                draw_checkbox_icon(h, col_x + 2.0, screen_y, base_fs, chk, theme)
+                                v.hits.push(HitRect { x: col_x, y: screen_y, w: 22.0, h: base_fs * 1.5, kind: .Checkbox { src_offset: st }, cursor: CUR_POINTER })
+                            } else if start is .Some(s) {
+                                let _ = HostFfi.text_draw(h, col_x, screen_y, "${s + item}.", empty_spans, 22.0, base_fs, 0u64, 2u64, theme.muted.pack())
+                            } else {
+                                draw_bullet_icon(h, col_x, screen_y, base_fs, 0u64, theme.muted.pack())
+                            }
+                            text_x = col_x + 26.0
+                            text_w = col_w - 26.0
+                        }
+                    }
+                    let th = HostFfi.text_draw(h, text_x, screen_y + top_pad, dt.display, sp.view_of(), text_w, fsz, 0u64, 0u64, theme.fg.pack())
+                    let eff_h = if th < fsz * 1.4 { fsz * 1.4 } else { th }
+                    HostFfi.text_caret(h, dt.display, sp.view_of(), text_w, fsz, 0u64, 0u64, d_caret)
+                    let cx = text_x + HostFfi.caret_x(h)
+                    let cy = screen_y + top_pad + HostFfi.caret_y(h)
+                    let ch = HostFfi.caret_h(h)
+                    if d_lo == d_hi || v.prefs.vim_mode {
+                        HostFfi.fill_rect(h, cx, cy, 2.0, ch, 0.0, theme.accent.pack())
+                    }
+                    reveal_caret_y = .Some((cy, cy + ch))
+                    if v.completion is .Some(comp) {
+                        comp.x = cx
+                        comp.y = cy + ch + 4.0
+                    }
+                    drawn_h = top_pad + eff_h + bot_pad
+                    v.hits.push(HitRect { x: text_x, y: screen_y, w: text_w, h: drawn_h, kind: .PreviewBlock { row: ri, block: bi, src_start: st, src_end: en }, cursor: CUR_TEXT })
+                    v.text_hits.push(TextHit { key: mdcore.SelKey { path: [bi] }, x: text_x, y: screen_y + top_pad, w: text_w, h: eff_h, text: dt.display, font_size: fsz, is_mono: false, align: 0u64, base_offset: 0u64 })
+                }
+            }
+        } else {
+            match rk {
+                .Block { block } => {
+                    // Push PreviewBlock BEFORE draw_block so Link / CodeCopy / Checkbox hits win in reverse hit-test!
+                    let est = v.tabs.items[ti].row_heights[ri]
+                    let pb_idx = v.hits.len()
+                    v.hits.push(HitRect { x: col_x, y: screen_y, w: col_w, h: est, kind: .PreviewBlock { row: ri, block, src_start, src_end }, cursor: CUR_TEXT })
+                    let kp: Vec<u64> = [block]
+                    let hsc = v.tabs.items[ti].code_scroll_x.get(block) ?? 0.0
+                    drawn_h = draw_block(
+                        h, mut v.graphics, mut v.hits, mut v.text_hits,
+                        v.tabs.items[ti].doc.blocks[block], block, move kp,
+                        v.tabs.items[ti].doc_sel, v.tabs.items[ti].base_dir,
+                        col_x, screen_y, col_w, base_fs, zoom, theme, copied_block, hsc,
+                        v.hover_x, v.hover_y, 0u64, false, src_start,
+                    )
+                    if pb_idx < v.hits.len() { v.hits[pb_idx].h = drawn_h }
+                }
+                .TableHeader { block } => {
+                    if v.tabs.items[ti].doc.blocks[block] is .Table { aligns, header, rows } {
+                        let (tbl_w, ncols) = compute_table_width(header.view_of(), rows.view_of(), col_w, zoom)
+                        let cw = tbl_w / ncols.to_f64()
+                        let row_h = 29.0 * zoom
+                        for ci in 0u64..ncols {
+                            HostFfi.text_measure(h, header[ci].text, empty_spans, cw - 16.0, base_fs, 0u64, 0u64)
+                            let ch = HostFfi.text_last_h(h) + 8.0
+                            if ch > row_h { row_h = ch }
+                        }
+                        let ty = screen_y + 16.0
+                        let row_hov = v.hover_x >= col_x - 20.0 && v.hover_x <= col_x + tbl_w + 28.0 && v.hover_y >= screen_y && v.hover_y <= ty + row_h
+                        let drag_active = v.dragging_table_col.is_some() || v.dragging_table_row.is_some()
+
+                        // Column drag handles above header (hover-only 6-dot grip!)
+                        for ci in 0u64..ncols {
+                            let hx = col_x + ci.to_f64() * cw + cw * 0.5 - 10.0
+                            if row_hov || drag_active {
+                                draw_col_grip(h, hx + 10.0, screen_y + 8.0, theme.muted.pack())
+                            }
+                            v.hits.push(HitRect { x: hx, y: screen_y, w: 20.0, h: 16.0, kind: .TableColHandle { block, col: ci }, cursor: CUR_GRAB })
+                        }
+                        // Row drag handle on left (hover-only 6-dot grip!)
+                        if row_hov || drag_active {
+                            draw_row_grip(h, col_x - 10.0, ty + row_h * 0.5, theme.muted.pack())
+                        }
+                        v.hits.push(HitRect { x: col_x - 18.0, y: ty, w: 16.0, h: row_h, kind: .TableRowHandle { block, row: 0u64 }, cursor: CUR_GRAB })
+
+                        // Header cells: NO code_bg fill, SEMIBOLD text, TextHit + Links + live in-cell caret!
+                        for ci in 0u64..ncols {
+                            let cx = col_x + ci.to_f64() * cw
+                            let al = if ci < aligns.len() { align_to_u64(aligns[ci]) } else { 0u64 }
+                            let in_grid = v.tabs.items[ti].live is .Some(lv) && lv.block == block && lv.grid_sel is .Some(gs) && gs.contains(0u64, ci)
+                            if in_grid { HostFfi.fill_rect(h, cx, ty, cw, row_h, 0.0, theme.selection.pack()) }
+                            let is_active_cell = v.tabs.items[ti].live is .Some(lv) && lv.block == block && lv.table_cell == .Some(mdcore.CellCoord { row: 0u64, col: ci })
+                            HostFfi.stroke_rect(h, cx, ty, cw, row_h, 0.0, if is_active_cell { 1.5 } else { 1.0 }, if is_active_cell { theme.accent.pack() } else { theme.border.pack() })
+                            v.hits.push(HitRect { x: cx, y: ty, w: cw, h: row_h, kind: .TableCell { block, row: 0u64, col: ci }, cursor: CUR_TEXT })
+
+                            if is_active_cell && v.tabs.items[ti].buf is .Some(buf) {
+                                if mdcore.find_table_cell_span(buf, src_start, src_end, 0u64, ci) is .Some(cs) {
+                                    let csrc = if cs.start <= cs.end && cs.end <= buf.text.len() { buf.text[cs.start..cs.end].clone() } else { "" }
+                                    let ra = if v.tabs.items[ti].anchor >= cs.start { v.tabs.items[ti].anchor - cs.start } else { 0u64 }
+                                    let rh = if v.tabs.items[ti].caret >= cs.start { v.tabs.items[ti].caret - cs.start } else { 0u64 }
+                                    let dlo = if ra <= rh { ra } else { rh }
+                                    let dhi = if ra <= rh { rh } else { ra }
+                                    let cdt = mdcore.build_display_text_ex(csrc, dlo, dhi, true, 0u64, true)
+                                    let sp = pack_display_spans(cdt, theme, cdt.src_to_disp(dlo), cdt.src_to_disp(dhi), SPAN_SEMIBOLD)
+                                    let _ = HostFfi.text_draw(h, cx + 8.0, ty + 4.0, cdt.display, sp.view_of(), cw - 16.0, base_fs, 0u64, al, theme.fg.pack())
+                                    HostFfi.text_caret(h, cdt.display, sp.view_of(), cw - 16.0, base_fs, 0u64, al, cdt.src_to_disp(rh))
+                                    HostFfi.fill_rect(h, cx + 8.0 + HostFfi.caret_x(h), ty + 4.0 + HostFfi.caret_y(h), 2.0, HostFfi.caret_h(h), 0.0, theme.accent.pack())
+                                    v.text_hits.push(TextHit { key: mdcore.SelKey { path: [block, 0u64, ci] }, x: cx + 8.0, y: ty + 4.0, w: cw - 16.0, h: row_h - 8.0, text: cdt.display, font_size: base_fs, is_mono: false, align: al, base_offset: 0u64 })
+                                }
+                            } else {
+                                let skey = mdcore.SelKey { path: [block, 0u64, ci] }
+                                let sr: Option<mdcore.ByteRange> = if v.tabs.items[ti].doc_sel is .Some(s) { s.range_for(skey, header[ci].text.len()) } else { .None }
+                                let sp = pack_richtext_spans_ex(header[ci], theme, sr, SPAN_SEMIBOLD, false)
+                                let _ = HostFfi.text_draw(h, cx + 8.0, ty + 4.0, header[ci].text, sp.view_of(), cw - 16.0, base_fs, 0u64, al, theme.fg.pack())
+                                v.text_hits.push(TextHit { key: move skey, x: cx + 8.0, y: ty + 4.0, w: cw - 16.0, h: row_h - 8.0, text: header[ci].text.clone(), font_size: base_fs, is_mono: false, align: al, base_offset: 0u64 })
+                                register_richtext_links(h, mut v.hits, header[ci], sp.view_of(), cx + 8.0, ty + 4.0, cw - 16.0, base_fs, al)
+                            }
+                        }
+
+                        // Hover-only '+' button at right to add column
+                        let px = col_x + tbl_w + 4.0
+                        if row_hov {
+                            HostFfi.fill_rect(h, px, ty + 2.0, 20.0, row_h - 4.0, 4.0, theme.hover.pack())
+                            let _ = HostFfi.text_draw(h, px, ty + 4.0, "+", empty_spans, 20.0, 14.0, 0u64, 1u64, theme.muted.pack())
+                        }
+                        v.hits.push(HitRect { x: px, y: ty, w: 20.0, h: row_h, kind: .TableAddCol { block }, cursor: CUR_POINTER })
+
+                        // 3px accent drop indicator for column drag
+                        if v.dragging_table_col is .Some(dc) && dc.0 == block {
+                            if v.table_drop_target is .Some(tcol) && tcol <= ncols {
+                                let dx = col_x + tcol.to_f64() * cw - 1.5
+                                HostFfi.fill_rect(h, dx, ty, 3.0, row_h, 0.0, theme.accent.pack())
+                            }
+                        }
+                        drawn_h = row_h + 16.0
+                    }
+                }
+                .TableRow { block, row, last } => {
+                    if v.tabs.items[ti].doc.blocks[block] is .Table { aligns, header, rows } && row < rows.len() {
+                        let (tbl_w, ncols) = compute_table_width(header.view_of(), rows.view_of(), col_w, zoom)
+                        let cw = tbl_w / ncols.to_f64()
+                        let row_h = 29.0 * zoom
+                        for ci in 0u64..ncols {
+                            if ci < rows[row].len() {
+                                HostFfi.text_measure(h, rows[row][ci].text, empty_spans, cw - 16.0, base_fs, 0u64, 0u64)
+                                let ch = HostFfi.text_last_h(h) + 8.0
+                                if ch > row_h { row_h = ch }
+                            }
+                        }
+                        let tbl_row = row + 1u64
+                        let row_hov = v.hover_x >= col_x - 20.0 && v.hover_x <= col_x + tbl_w + 28.0 && v.hover_y >= screen_y && v.hover_y <= screen_y + row_h + (if last { 20.0 } else { 0.0 })
+                        let drag_active = v.dragging_table_col.is_some() || v.dragging_table_row.is_some()
+
+                        if row_hov || drag_active {
+                            draw_row_grip(h, col_x - 10.0, screen_y + row_h * 0.5, theme.muted.pack())
+                        }
+                        v.hits.push(HitRect { x: col_x - 18.0, y: screen_y, w: 16.0, h: row_h, kind: .TableRowHandle { block, row: tbl_row }, cursor: CUR_GRAB })
+
+                        for ci in 0u64..ncols {
+                            let cx = col_x + ci.to_f64() * cw
+                            let al = if ci < aligns.len() { align_to_u64(aligns[ci]) } else { 0u64 }
+                            let in_grid = v.tabs.items[ti].live is .Some(lv) && lv.block == block && lv.grid_sel is .Some(gs) && gs.contains(tbl_row, ci)
+                            if in_grid { HostFfi.fill_rect(h, cx, screen_y, cw, row_h, 0.0, theme.selection.pack()) }
+                            let is_active_cell = v.tabs.items[ti].live is .Some(lv) && lv.block == block && lv.table_cell == .Some(mdcore.CellCoord { row: tbl_row, col: ci })
+                            HostFfi.stroke_rect(h, cx, screen_y, cw, row_h, 0.0, if is_active_cell { 1.5 } else { 1.0 }, if is_active_cell { theme.accent.pack() } else { theme.border.pack() })
+                            v.hits.push(HitRect { x: cx, y: screen_y, w: cw, h: row_h, kind: .TableCell { block, row: tbl_row, col: ci }, cursor: CUR_TEXT })
+
+                            if is_active_cell && v.tabs.items[ti].buf is .Some(buf) {
+                                if mdcore.find_table_cell_span(buf, src_start, src_end, tbl_row, ci) is .Some(cs) {
+                                    let csrc = if cs.start <= cs.end && cs.end <= buf.text.len() { buf.text[cs.start..cs.end].clone() } else { "" }
+                                    let ra = if v.tabs.items[ti].anchor >= cs.start { v.tabs.items[ti].anchor - cs.start } else { 0u64 }
+                                    let rh = if v.tabs.items[ti].caret >= cs.start { v.tabs.items[ti].caret - cs.start } else { 0u64 }
+                                    let dlo = if ra <= rh { ra } else { rh }
+                                    let dhi = if ra <= rh { rh } else { ra }
+                                    let cdt = mdcore.build_display_text_ex(csrc, dlo, dhi, true, 0u64, true)
+                                    let sp = pack_display_spans(cdt, theme, cdt.src_to_disp(dlo), cdt.src_to_disp(dhi), 0u32)
+                                    let _ = HostFfi.text_draw(h, cx + 8.0, screen_y + 4.0, cdt.display, sp.view_of(), cw - 16.0, base_fs, 0u64, al, theme.fg.pack())
+                                    HostFfi.text_caret(h, cdt.display, sp.view_of(), cw - 16.0, base_fs, 0u64, al, cdt.src_to_disp(rh))
+                                    HostFfi.fill_rect(h, cx + 8.0 + HostFfi.caret_x(h), screen_y + 4.0 + HostFfi.caret_y(h), 2.0, HostFfi.caret_h(h), 0.0, theme.accent.pack())
+                                    v.text_hits.push(TextHit { key: mdcore.SelKey { path: [block, tbl_row, ci] }, x: cx + 8.0, y: screen_y + 4.0, w: cw - 16.0, h: row_h - 8.0, text: cdt.display, font_size: base_fs, is_mono: false, align: al, base_offset: 0u64 })
+                                }
+                            } else if ci < rows[row].len() {
+                                let skey = mdcore.SelKey { path: [block, tbl_row, ci] }
+                                let sr: Option<mdcore.ByteRange> = if v.tabs.items[ti].doc_sel is .Some(s) { s.range_for(skey, rows[row][ci].text.len()) } else { .None }
+                                let sp = pack_richtext_spans_ex(rows[row][ci], theme, sr, 0u32, false)
+                                let _ = HostFfi.text_draw(h, cx + 8.0, screen_y + 4.0, rows[row][ci].text, sp.view_of(), cw - 16.0, base_fs, 0u64, al, theme.fg.pack())
+                                v.text_hits.push(TextHit { key: move skey, x: cx + 8.0, y: screen_y + 4.0, w: cw - 16.0, h: row_h - 8.0, text: rows[row][ci].text.clone(), font_size: base_fs, is_mono: false, align: al, base_offset: 0u64 })
+                                register_richtext_links(h, mut v.hits, rows[row][ci], sp.view_of(), cx + 8.0, screen_y + 4.0, cw - 16.0, base_fs, al)
+                            }
+                        }
+
+                        // Hover-only '+' add-column button on EVERY row!
+                        let px = col_x + tbl_w + 4.0
+                        if row_hov {
+                            HostFfi.fill_rect(h, px, screen_y + 2.0, 20.0, row_h - 4.0, 4.0, theme.hover.pack())
+                            let _ = HostFfi.text_draw(h, px, screen_y + 4.0, "+", empty_spans, 20.0, 14.0, 0u64, 1u64, theme.muted.pack())
+                        }
+                        v.hits.push(HitRect { x: px, y: screen_y, w: 20.0, h: row_h, kind: .TableAddCol { block }, cursor: CUR_POINTER })
+
+                        // 3px accent drop indicator for row/col drag
+                        if v.dragging_table_col is .Some(dc) && dc.0 == block {
+                            if v.table_drop_target is .Some(tcol) && tcol <= ncols {
+                                HostFfi.fill_rect(h, col_x + tcol.to_f64() * cw - 1.5, screen_y, 3.0, row_h, 0.0, theme.accent.pack())
+                            }
+                        }
+                        if v.dragging_table_row is .Some(dr) && dr.0 == block {
+                            if v.table_drop_target is .Some(trow) && trow == tbl_row {
+                                HostFfi.fill_rect(h, col_x, screen_y - 1.5, tbl_w, 3.0, 0.0, theme.accent.pack())
+                            }
+                        }
+
+                        if last {
+                            let by = screen_y + row_h + 2.0
+                            if row_hov {
+                                HostFfi.fill_rect(h, col_x, by, tbl_w, 16.0, 4.0, theme.hover.pack())
+                                let _ = HostFfi.text_draw(h, col_x, by - 1.0, "+", empty_spans, tbl_w, 12.0, 0u64, 1u64, theme.muted.pack())
+                            }
+                            v.hits.push(HitRect { x: col_x, y: by, w: tbl_w, h: 16.0, kind: .TableAddRow { block }, cursor: CUR_POINTER })
+                            drawn_h = row_h + 28.0
+                        } else {
+                            drawn_h = row_h
+                        }
+                    }
+                }
+                .ListItem { block, item, last } => {
+                    if v.tabs.items[ti].doc.blocks[block] is .List { start, items } && item < items.len() {
+                        let it = items[item]
+                        let item_done = it.checked == .Some(true)
+                        let item_src = if block < v.tabs.items[ti].doc.children.len() && item < v.tabs.items[ti].doc.children[block].len() {
+                            v.tabs.items[ti].doc.children[block][item]
+                        } else {
+                            src_start
+                        }
+                        let pb_idx = v.hits.len()
+                        v.hits.push(HitRect { x: col_x + 26.0, y: screen_y, w: col_w - 26.0, h: v.tabs.items[ti].row_heights[ri], kind: .PreviewBlock { row: ri, block, src_start: item_src, src_end }, cursor: CUR_TEXT })
+                        if it.checked is .Some(chk) {
+                            draw_checkbox_icon(h, col_x + 2.0, screen_y, base_fs, chk, theme)
+                            v.hits.push(HitRect { x: col_x, y: screen_y, w: 22.0, h: base_fs * 1.5, kind: .Checkbox { src_offset: item_src }, cursor: CUR_POINTER })
+                        } else if start is .Some(s) {
+                            let _ = HostFfi.text_draw(h, col_x, screen_y, "${s + item}.", empty_spans, 22.0, base_fs, 0u64, 2u64, theme.muted.pack())
+                        } else {
+                            draw_bullet_icon(h, col_x, screen_y, base_fs, 0u64, theme.muted.pack())
+                        }
+                        let cy = screen_y
+                        for bi2 in 0u64..it.blocks.len() {
+                            let kp: Vec<u64> = [block, item, bi2]
+                            let bh = draw_block(h, mut v.graphics, mut v.hits, mut v.text_hits, it.blocks[bi2], block, move kp, v.tabs.items[ti].doc_sel, v.tabs.items[ti].base_dir, col_x + 26.0, cy, col_w - 26.0, base_fs, zoom, theme, copied_block, 0.0, v.hover_x, v.hover_y, 1u64, item_done, item_src)
+                            cy = cy + bh
+                        }
+                        drawn_h = (cy - screen_y) + (if last { 16.0 } else { 4.0 })
+                        if pb_idx < v.hits.len() { v.hits[pb_idx].h = drawn_h }
+                    }
+                }
+                .CodeChunk { block, chunk, byte_start, byte_end, last, .. } => {
+                    if v.tabs.items[ti].doc.blocks[block] is .Code { lang, code, highlights } {
+                        let cfs = 13.5 * zoom
+                        let slice = if byte_start <= byte_end && byte_end <= code.len() { code[byte_start..byte_end].clone() } else { "" }
+                        let hsc = v.tabs.items[ti].code_scroll_x.get(block) ?? 0.0
+                        let skey = mdcore.SelKey { path: [block] }
+                        let sr_abs: Option<mdcore.ByteRange> = if v.tabs.items[ti].doc_sel is .Some(s) { s.range_for(skey, code.len()) } else { .None }
+                        let sr_rel: Option<mdcore.ByteRange> = if sr_abs is .Some(r) && r.end > byte_start && r.start < byte_end {
+                            let s0 = if r.start > byte_start { r.start - byte_start } else { 0u64 }
+                            let s1 = if r.end < byte_end { r.end - byte_start } else { slice.len() }
+                            if s0 < s1 { .Some(mdcore.ByteRange { start: s0, end: s1 }) } else { .None }
+                        } else { .None }
+                        let sp = pack_code_spans(highlights.view_of(), byte_start, slice.len(), theme, sr_rel)
+                        HostFfi.text_measure(h, slice, sp.view_of(), -1.0, cfs, 1u64, 0u64)
+                        let th = HostFfi.text_last_h(h)
+                        let top_pad = if chunk == 0u64 { 16.0 } else { 2.0 }
+                        let bot_pad = if last { 16.0 } else { 2.0 }
+                        let box_h = th + top_pad + bot_pad
+                        drawn_h = box_h + (if last { 16.0 } else { 0.0 })
+                        v.hits.push(HitRect { x: col_x, y: screen_y, w: col_w, h: drawn_h, kind: .PreviewBlock { row: ri, block, src_start, src_end }, cursor: CUR_TEXT })
+
+                        HostFfi.fill_rect(h, col_x, screen_y, col_w, box_h, if chunk == 0u64 || last { 6.0 } else { 0.0 }, theme.code_bg.pack())
+                        HostFfi.clip_push(h, col_x + 16.0, screen_y + top_pad, col_w - 32.0, th + 6.0)
+                        let _ = HostFfi.text_draw(h, col_x + 16.0 - hsc, screen_y + top_pad, slice, sp.view_of(), -1.0, cfs, 1u64, 0u64, theme.fg.pack())
+                        HostFfi.clip_pop(h)
+                        v.text_hits.push(TextHit { key: move skey, x: col_x + 16.0 - hsc, y: screen_y + top_pad, w: col_w - 32.0, h: th, text: slice, font_size: cfs, is_mono: true, align: 0u64, base_offset: byte_start })
+
+                        if chunk == 0u64 {
+                            let hovered = v.hover_x >= col_x && v.hover_x <= col_x + col_w && v.hover_y >= screen_y && v.hover_y <= screen_y + box_h
+                            let is_copied = copied_block == .Some(block)
+                            if hovered || is_copied {
+                                let bx = col_x + col_w - 28.0
+                                let by = screen_y + 4.0
+                                let btn_hov = v.hover_x >= bx && v.hover_x <= bx + 22.0 && v.hover_y >= by && v.hover_y <= by + 22.0
+                                if btn_hov { HostFfi.fill_rect(h, bx, by, 22.0, 22.0, 3.0, theme.hover.pack()) }
+                                if is_copied { draw_check_icon(h, bx + 11.0, by + 11.0, theme.tip.pack()) }
+                                else { draw_copy_icon(h, bx + 11.0, by + 11.0, theme.muted.pack()) }
+                                v.hits.push(HitRect { x: bx, y: by, w: 22.0, h: 22.0, kind: .CodeCopy { block }, cursor: CUR_POINTER })
+                            } else if !lang.is_empty() {
+                                let _ = HostFfi.text_draw(h, col_x + col_w - 168.0, screen_y + 4.0, lang, empty_spans, 160.0, 12.0 * zoom, 1u64, 2u64, theme.muted.pack())
+                            }
+                        }
+                    }
+                }
+                .QuoteCallout { block, .. } => {
+                    if v.tabs.items[ti].doc.blocks[block] is .Quote { callout: .Some(c), .. } {
+                        let col = theme.callout(c).pack()
+                        let title = callout_title(c)
+                        let sp = std.bytes.Bytes.with_capacity(24u64)
+                        push_span_rec(mut sp, 0u64, title.len(), col, 0u32, SPAN_SEMIBOLD)
+                        let th = HostFfi.text_draw(h, col_x + 16.0, screen_y + 4.0, title, sp.view_of(), col_w - 16.0, base_fs, 0u64, 0u64, col)
+                        drawn_h = th + 10.0
+                        HostFfi.fill_rect(h, col_x, screen_y, 4.0, drawn_h, 0.0, col)
+                    }
+                }
+                .QuoteChild { block, child, last, .. } => {
+                    if v.tabs.items[ti].doc.blocks[block] is .Quote { callout, blocks } && child < blocks.len() {
+                        let is_callout = callout.is_some()
+                        let bar_col = if callout is .Some(c) { theme.callout(c).pack() } else { theme.accent.pack() }
+                        let bar_w = if is_callout { 4.0 } else { 2.0 }
+                        let pl = if is_callout { 16.0 } else { 11.0 }
+                        let child_src = if block < v.tabs.items[ti].doc.children.len() && child < v.tabs.items[ti].doc.children[block].len() {
+                            v.tabs.items[ti].doc.children[block][child]
+                        } else {
+                            src_start
+                        }
+                        let pb_idx = v.hits.len()
+                        v.hits.push(HitRect { x: col_x + pl, y: screen_y, w: col_w - pl, h: v.tabs.items[ti].row_heights[ri], kind: .PreviewBlock { row: ri, block, src_start: child_src, src_end }, cursor: CUR_TEXT })
+                        let kp: Vec<u64> = [block, child]
+                        let bh = draw_block(h, mut v.graphics, mut v.hits, mut v.text_hits, blocks[child], block, move kp, v.tabs.items[ti].doc_sel, v.tabs.items[ti].base_dir, col_x + pl, screen_y, col_w - pl, base_fs, zoom, theme, copied_block, 0.0, v.hover_x, v.hover_y, 1u64, false, child_src)
+                        drawn_h = bh + (if last { 16.0 } else { 8.0 })
+                        HostFfi.fill_rect(h, col_x, screen_y, bar_w, bh + (if last { 4.0 } else { 8.0 }), 0.0, bar_col)
+                        if pb_idx < v.hits.len() { v.hits[pb_idx].h = drawn_h }
+                    }
+                }
+            }
+        }
+
+        let old_h = v.tabs.items[ti].row_heights[ri]
+        let diff_h = if drawn_h > old_h { drawn_h - old_h } else { old_h - drawn_h }
+        if diff_h > 0.5 {
+            // If an off-screen row strictly above the viewport changed height on first measurement,
+            // shift scroll_y by the delta so visible content stays rock-solid without jumping!
+            if cur_y + old_h <= scroll_y {
+                let adj = v.tabs.items[ti].scroll_y + (drawn_h - old_h)
+                v.tabs.items[ti].scroll_y = if adj < 0.0 { 0.0 } else { adj }
+                scroll_y = v.tabs.items[ti].scroll_y
+            }
+            v.tabs.items[ti].row_heights[ri] = drawn_h
+            height_changed = true
+        }
+        cur_y = cur_y + drawn_h
+    }
+
+    // Trailing virtual line caret at EOF (VirtualLine::AfterFence)
+    if v.tabs.items[ti].live is .Some(lv) && lv.trailing {
+        let end_y = vp_top + cur_y - scroll_y
+        HostFfi.fill_rect(h, col_x, end_y, 2.0, base_fs * 1.4, 0.0, theme.accent.pack())
+        reveal_caret_y = .Some((end_y, end_y + base_fs * 1.4))
+    }
+
+    if height_changed {
+        let acc = CONTENT_PAD_TOP
+        for i in 0u64..n_rows {
+            v.tabs.items[ti].row_y[i] = acc
+            acc = acc + v.tabs.items[ti].row_heights[i]
+        }
+        v.tabs.items[ti].content_h = acc + 80.0
+    }
+
+    // Auto-reveal caret in Preview if requested
+    if v.tabs.items[ti].reveal_caret {
+        v.tabs.items[ti].reveal_caret = false
+        if reveal_caret_y is .Some(ry) {
+            if ry.0 < vp_top + 16.0 {
+                v.tabs.items[ti].scroll_y = v.tabs.items[ti].scroll_y - (vp_top + 16.0 - ry.0)
+                if v.tabs.items[ti].scroll_y < 0.0 { v.tabs.items[ti].scroll_y = 0.0 }
+                v.needs_redraw = true
+            } else if ry.1 > win_h - 24.0 {
+                v.tabs.items[ti].scroll_y = v.tabs.items[ti].scroll_y + (ry.1 - (win_h - 24.0))
+                v.needs_redraw = true
+            }
+        }
+    }
+
+    // Overlay Scrollbar (exact Rust geometry: 14px hit track, 6px idle -> 8px hover/drag, alpha 0.45 -> 0.80)
+    let thumb = mdcore.scrollbar_thumb(scroll_y, vp_h, v.tabs.items[ti].content_h, vp_h - 8.0)
+    if thumb.visible {
+        let track_x = win_w - SCROLLBAR_W
+        let sb_hov = v.dragging_scrollbar || (v.hover_x >= track_x && v.hover_x <= win_w && v.hover_y >= vp_top && v.hover_y <= win_h)
+        let tw = if sb_hov { 8.0 } else { 6.0 }
+        let alpha: u8 = if sb_hov { 204u8 } else { 115u8 }
+        let tx = win_w - 3.0 - tw
+        v.hits.push(HitRect { x: track_x, y: vp_top, w: SCROLLBAR_W, h: vp_h, kind: .ScrollbarTrack, cursor: CUR_DEFAULT })
+        HostFfi.fill_rect(h, tx, vp_top + 4.0 + thumb.top, tw, thumb.height, tw * 0.5, theme.muted.with_alpha(alpha).pack())
+        v.hits.push(HitRect { x: track_x, y: vp_top + 4.0 + thumb.top, w: SCROLLBAR_W, h: thumb.height, kind: .ScrollbarThumb, cursor: if v.dragging_scrollbar { CUR_GRABBING } else { CUR_GRAB } })
+    }
+
+    HostFfi.clip_pop(h)
+}
+
+/// Compute Source view gutter width (0 when Vim is off; dynamic width when Vim is on, matching `mdeditor-rs`).
+pub fn source_gutter_width(vim_mode: bool, line_count: u64, zoom: f64) -> f64 {
+    if !vim_mode { return 0.0 }
+    let digits: u64 = 1u64
+    let v = line_count
+    while v >= 10u64 { digits = digits + 1u64; v = v / 10u64 }
+    let eff = if digits < 3u64 { 3u64 } else { digits }
+    16.0 + 9.0 * zoom * eff.to_f64()
+}
+
+/// Draw the Source editor view (exact `mdeditor-rs` parity: Vim-only gutter, `#` heading tint, 16px/24px, auto-reveal, Visual Block!).
+priv fn draw_source(mut v: Viewer, win_w: f64, win_h: f64, vp_top: f64) needs { HostFfi } {
+    if v.tabs.items.is_empty() { return }
+    let ti = v.tabs.active
+    let h = v.host
+    let theme = v.theme
+    let empty_spans: [u8; 0] = []
+    let vp_h = win_h - vp_top
+    if vp_h <= 0.0 { return }
+
+    let zoom = v.prefs.zoom_scale()
+    let fsz = 16.0 * zoom
+    let line_h = 24.0 * zoom
+    let pad: f64 = 16.0
+
+    let .Some(buf) = v.tabs.items[ti].buf else { return }
+    let total_lines = buf.line_count()
+    let gutter_w = source_gutter_width(v.prefs.vim_mode, total_lines, zoom)
+    let text_x = gutter_w + pad
+    let content_h = total_lines.to_f64() * line_h + pad * 2.0 + 48.0
+    v.tabs.items[ti].content_h = content_h
+
+    let caret = v.tabs.items[ti].caret
+    let anchor = v.tabs.items[ti].anchor
+    let caret_ln = buf.line_at_offset(caret)
+
+    // Auto-reveal caret vertically and horizontally!
+    if v.tabs.items[ti].reveal_caret {
+        v.tabs.items[ti].reveal_caret = false
+        let caret_y = pad + caret_ln.to_f64() * line_h
+        if caret_y < v.tabs.items[ti].scroll_y + pad {
+            let ny = caret_y - pad
+            v.tabs.items[ti].scroll_y = if ny < 0.0 { 0.0 } else { ny }
+        } else if caret_y + line_h > v.tabs.items[ti].scroll_y + vp_h - pad {
+            v.tabs.items[ti].scroll_y = caret_y + line_h - vp_h + pad
+        }
+        let clt = buf.line_text(caret_ln).replace("\t", " ")
+        let col_off = if caret >= buf.line_start(caret_ln) { caret - buf.line_start(caret_ln) } else { 0u64 }
+        HostFfi.text_caret(h, clt, empty_spans, -1.0, fsz, 1u64, 0u64, col_off)
+        let cx_abs = HostFfi.caret_x(h)
+        let vis_w = win_w - text_x - pad
+        if cx_abs < v.tabs.items[ti].scroll_x {
+            v.tabs.items[ti].scroll_x = cx_abs
+        } else if vis_w > 40.0 && cx_abs > v.tabs.items[ti].scroll_x + vis_w {
+            v.tabs.items[ti].scroll_x = cx_abs - vis_w
+        }
+    }
+
+    let scroll_y = v.tabs.items[ti].scroll_y
+    let scroll_x = v.tabs.items[ti].scroll_x
+    let first_ln = if scroll_y > pad { ((scroll_y - pad) / line_h).to_u64() } else { 0u64 }
+    let visible_cnt = (vp_h / line_h).to_u64() + 3u64
+    let last_ln = if first_ln + visible_cnt < total_lines { first_ln + visible_cnt } else { total_lines }
+
+    let is_vim_vis = v.prefs.vim_mode && (v.tabs.items[ti].vim.mode is .VisualChar | .VisualLine | .VisualBlock)
+    let vis_ranges: Vec<mdcore.ByteRange> = if is_vim_vis {
+        mdcore.vim_visual_ranges(v.tabs.items[ti].vim, buf, caret)
+    } else {
+        Vec.new<mdcore.ByteRange>()
+    }
+    let sel_lo = if anchor <= caret { anchor } else { caret }
+    let sel_hi = if anchor <= caret { caret } else { anchor }
+
+    HostFfi.clip_push(h, 0.0, vp_top, win_w, vp_h)
+
+    for ln in first_ln..last_ln {
+        let ly = vp_top + pad + ln.to_f64() * line_h - scroll_y
+
+        // Vim-only borderless gutter
+        if gutter_w > 0.0 {
+            let num = if ln != caret_ln {
+                if ln > caret_ln { ln - caret_ln } else { caret_ln - ln }
+            } else {
+                ln + 1u64
+            }
+            let _ = HostFfi.text_draw(h, 0.0, ly + 2.0, "${num}", empty_spans, gutter_w - 8.0, fsz * 0.88, 1u64, 2u64, if ln == caret_ln { theme.accent.pack() } else { theme.muted.pack() })
+        }
+
+        let ls = buf.line_start(ln)
+        let le = buf.line_end(ln)
+        let lt = buf.line_text(ln).replace("\t", " ")
+        let bom = mdcore.bom_len(lt)
+        let is_heading = lt.len() > bom && lt[bom..lt.len()].starts_with("#")
+        let base_col = if is_heading { theme.link.pack() } else { theme.fg.pack() }
+
+        let sp = std.bytes.Bytes.new()
+        let line_sel_overhang = false
+        if is_vim_vis {
+            for vr in vis_ranges {
+                if vr.end > ls && vr.start <= le {
+                    let s0 = if vr.start > ls { vr.start - ls } else { 0u64 }
+                    let s1 = if vr.end < le { vr.end - ls } else { le - ls }
+                    if s0 < s1 { push_span_rec(mut sp, s0, s1, 0u32, theme.selection.pack(), 0u32) }
+                    if vr.end > le { line_sel_overhang = true }
+                }
+            }
+        } else if sel_lo < sel_hi && sel_hi > ls && sel_lo <= le {
+            let s0 = if sel_lo > ls { sel_lo - ls } else { 0u64 }
+            let s1 = if sel_hi < le { sel_hi - ls } else { le - ls }
+            if s0 < s1 { push_span_rec(mut sp, s0, s1, 0u32, theme.selection.pack(), 0u32) }
+            if sel_hi > le { line_sel_overhang = true }
+        }
+
+        HostFfi.clip_push(h, gutter_w, ly - 2.0, win_w - gutter_w, line_h + 4.0)
+        if line_sel_overhang {
+            HostFfi.text_caret(h, lt, sp.view_of(), -1.0, fsz, 1u64, 0u64, lt.len())
+            HostFfi.fill_rect(h, text_x - scroll_x + HostFfi.caret_x(h), ly, 8.0, line_h, 0.0, theme.selection.pack())
+        }
+        let _ = HostFfi.text_draw(h, text_x - scroll_x, ly + 2.0, lt, sp.view_of(), -1.0, fsz, 1u64, 0u64, base_col)
+
+        // 2px theme.accent caret (matching mdeditor-rs; hidden when non-empty selection outside Vim)
+        if ln == caret_ln && (sel_lo == sel_hi || v.prefs.vim_mode) {
+            let col_off = if caret >= ls { caret - ls } else { 0u64 }
+            HostFfi.text_caret(h, lt, sp.view_of(), -1.0, fsz, 1u64, 0u64, col_off)
+            let cx = text_x - scroll_x + HostFfi.caret_x(h)
+            HostFfi.fill_rect(h, cx, ly + 1.0, 2.0, line_h - 2.0, 0.0, theme.accent.pack())
+            if v.completion is .Some(comp) {
+                comp.x = cx
+                comp.y = ly + line_h + 2.0
+            }
+        }
+        HostFfi.clip_pop(h)
+    }
+
+    HostFfi.clip_pop(h)
+}
+
+/// Draw overlays: Image Completion popup, Context menu, Dirty-tab prompt, Settings modal (exact Rust parity).
+priv fn draw_overlays(mut v: Viewer, win_w: f64, win_h: f64) needs { HostFfi } {
+    let h = v.host
+    let theme = v.theme
+    let empty_spans: [u8; 0] = []
+
+    // 1. Image path completion popup (280px, max 6 rows with sliding scroll, no emoji, folders in theme.link + '/')
+    if v.completion is .Some(comp) && comp.items.len() > 0u64 {
+        let total = comp.items.len()
+        let max_show = if total < 6u64 { total } else { 6u64 }
+        let start_i = if comp.selected >= 6u64 { comp.selected - 5u64 } else { 0u64 }
+        let pw: f64 = 280.0
+        let ph = max_show.to_f64() * 24.0 + 8.0
+        let px = if comp.x + pw > win_w - 8.0 { win_w - pw - 8.0 } else { comp.x }
+        let py = if comp.y + 160.0 > win_h { comp.y - ph - 26.0 } else { comp.y }
+        HostFfi.fill_rect(h, px, py, pw, ph, 6.0, theme.bar_bg.pack())
+        HostFfi.stroke_rect(h, px, py, pw, ph, 6.0, 1.0, theme.border.pack())
+        for slot in 0u64..max_show {
+            let idx = start_i + slot
+            if idx >= total { break }
+            let iy = py + 4.0 + slot.to_f64() * 24.0
+            if idx == comp.selected {
+                HostFfi.fill_rect(h, px + 4.0, iy, pw - 8.0, 24.0, 3.0, theme.selection.pack())
+            }
+            let item = comp.items[idx]
+            let lbl = if item.is_dir { "${item.name}/" } else { item.name.clone() }
+            let col = if item.is_dir { theme.link.pack() } else { theme.fg.pack() }
+            let _ = HostFfi.text_draw(h, px + 10.0, iy + 3.0, lbl, empty_spans, pw - 20.0, 14.0, 0u64, 0u64, col)
+            v.hits.push(HitRect { x: px + 4.0, y: iy, w: pw - 8.0, h: 24.0, kind: .CompletionChoice { index: idx }, cursor: CUR_POINTER })
+        }
+    }
+
+    // 2. Right-click Context Menu (Preview-only, shortcut hints, disabled Copy, conditional Delete row/col)
+    if v.context_menu is .Some(cm) {
+        let items: Vec<(str, str, str, bool)> = Vec.new<(str, str, str, bool)>() // (label, shortcut, action, enabled)
+        if cm.table_block.is_some() {
+            items.push(("Insert row above", "", "tbl_row_above", true))
+            items.push(("Insert row below", "", "tbl_row_below", true))
+            items.push(("Insert column left", "", "tbl_col_left", true))
+            items.push(("Insert column right", "", "tbl_col_right", true))
+            items.push(("Align left", "", "tbl_align_left", true))
+            items.push(("Align center", "", "tbl_align_center", true))
+            items.push(("Align right", "", "tbl_align_right", true))
+            if cm.table_rows > 1u64 { items.push(("Delete row", "", "tbl_del_row", true)) }
+            if cm.table_cols > 1u64 { items.push(("Delete column", "", "tbl_del_col", true)) }
+        } else {
+            items.push(("Copy", "Ctrl+C", "copy", cm.can_copy))
+            items.push(("Select All", "Ctrl+A", "select_all", true))
+        }
+        let mw: f64 = if cm.table_block.is_some() { 188.0 } else { 172.0 }
+        let mh = items.len().to_f64() * 28.0 + 8.0
+        let mx = if cm.x + mw > win_w - 8.0 { win_w - mw - 8.0 } else { cm.x }
+        let my = if cm.y + mh > win_h - 8.0 { win_h - mh - 8.0 } else { cm.y }
+        HostFfi.fill_rect(h, mx, my, mw, mh, 6.0, theme.bar_bg.pack())
+        HostFfi.stroke_rect(h, mx, my, mw, mh, 6.0, 1.0, theme.border.pack())
+        for i in 0u64..items.len() {
+            let iy = my + 4.0 + i.to_f64() * 28.0
+            let enabled = items[i].3
+            let hov = enabled && v.hover_x >= mx && v.hover_x <= mx + mw && v.hover_y >= iy && v.hover_y <= iy + 26.0
+            if hov {
+                HostFfi.fill_rect(h, mx + 4.0, iy, mw - 8.0, 26.0, 4.0, theme.hover.pack())
+            }
+            let _ = HostFfi.text_draw(h, mx + 12.0, iy + 4.0, items[i].0, empty_spans, mw - 72.0, 14.0, 0u64, 0u64, if enabled { theme.fg.pack() } else { theme.muted.pack() })
+            if !items[i].1.is_empty() {
+                let _ = HostFfi.text_draw(h, mx + mw - 66.0, iy + 5.0, items[i].1, empty_spans, 54.0, 12.0, 0u64, 2u64, theme.muted.pack())
+            }
+            if enabled {
+                v.hits.push(HitRect { x: mx + 4.0, y: iy, w: mw - 8.0, h: 26.0, kind: .ContextAction { action: items[i].2.clone() }, cursor: CUR_POINTER })
+            }
+        }
+    }
+
+    // 3. Unsaved Changes Confirmation Modal (exact Rust layout: 400px, rgba(0x10152070) backdrop, right-aligned buttons)
+    if v.dirty_prompt_tab is .Some(tid) {
+        HostFfi.fill_rect(h, 0.0, 0.0, win_w, win_h, 0.0, 0x10152070u32)
+        v.hits.push(HitRect { x: 0.0, y: 0.0, w: win_w, h: win_h, kind: .DirtyBackdrop, cursor: CUR_DEFAULT })
+
+        let mw: f64 = 400.0
+        let has_err = v.dirty_prompt_error.is_some()
+        let mh: f64 = if has_err { 188.0 } else { 158.0 }
+        let mx = (win_w - mw) * 0.5
+        let my = (win_h - mh) * 0.5
+        // Block backdrop clicks inside dialog
+        v.hits.push(HitRect { x: mx, y: my, w: mw, h: mh, kind: .DirtyPromptBtn { choice: 99u8 }, cursor: CUR_DEFAULT })
+        HostFfi.fill_rect(h, mx, my, mw, mh, 12.0, theme.bg.pack())
+        HostFfi.stroke_rect(h, mx, my, mw, mh, 12.0, 1.0, theme.border.pack())
+
+        let tsp = std.bytes.Bytes.with_capacity(24u64)
+        push_span_rec(mut tsp, 0u64, 15u64, theme.fg.pack(), 0u32, SPAN_SEMIBOLD)
+        let _ = HostFfi.text_draw(h, mx + 20.0, my + 18.0, "Unsaved changes", tsp.view_of(), mw - 40.0, 16.0, 0u64, 0u64, theme.fg.pack())
+
+        let tname = "Untitled.md"
+        for t in v.tabs.items { if t.id == tid { tname = t.title.clone() } }
+        let _ = HostFfi.text_draw(h, mx + 20.0, my + 48.0, "Save changes to \"${tname}\" before closing?", empty_spans, mw - 40.0, 14.0, 0u64, 0u64, theme.muted.pack())
+        if v.dirty_prompt_error is .Some(err) {
+            let _ = HostFfi.text_draw(h, mx + 20.0, my + 82.0, err, empty_spans, mw - 40.0, 13.0, 0u64, 0u64, theme.caution.pack())
+        }
+
+        let by = my + mh - 46.0
+        HostFfi.draw_line(h, mx, by - 12.0, mx + mw, by - 12.0, 1.0, theme.border.pack(), 0.0)
+
+        // Right-aligned [Cancel] [Discard] [Save]
+        let cx = mx + mw - 274.0
+        let dx = mx + mw - 186.0
+        let sx = mx + mw - 94.0
+        let c_hov = v.hover_x >= cx && v.hover_x <= cx + 78.0 && v.hover_y >= by && v.hover_y <= by + 30.0
+        HostFfi.fill_rect(h, cx, by, 78.0, 30.0, 6.0, if c_hov { theme.hover.pack() } else { theme.code_bg.pack() })
+        let _ = HostFfi.text_draw(h, cx, by + 6.0, "Cancel", empty_spans, 78.0, 13.5, 0u64, 1u64, theme.fg.pack())
+        v.hits.push(HitRect { x: cx, y: by, w: 78.0, h: 30.0, kind: .DirtyPromptBtn { choice: 0u8 }, cursor: CUR_POINTER })
+
+        let d_hov = v.hover_x >= dx && v.hover_x <= dx + 82.0 && v.hover_y >= by && v.hover_y <= by + 30.0
+        HostFfi.fill_rect(h, dx, by, 82.0, 30.0, 6.0, theme.caution.with_alpha(if d_hov { 66u8 } else { 41u8 }).pack())
+        let _ = HostFfi.text_draw(h, dx, by + 6.0, "Discard", empty_spans, 82.0, 13.5, 0u64, 1u64, theme.caution.pack())
+        v.hits.push(HitRect { x: dx, y: by, w: 82.0, h: 30.0, kind: .DirtyPromptBtn { choice: 1u8 }, cursor: CUR_POINTER })
+
+        let s_hov = v.hover_x >= sx && v.hover_x <= sx + 74.0 && v.hover_y >= by && v.hover_y <= by + 30.0
+        HostFfi.fill_rect(h, sx, by, 74.0, 30.0, 6.0, if s_hov { theme.accent.with_alpha(70u8).pack() } else { theme.selection.pack() })
+        let _ = HostFfi.text_draw(h, sx, by + 6.0, "Save", empty_spans, 74.0, 13.5, 0u64, 1u64, theme.link.pack())
+        v.hits.push(HitRect { x: sx, y: by, w: 74.0, h: 30.0, kind: .DirtyPromptBtn { choice: 2u8 }, cursor: CUR_POINTER })
+    }
+
+    // 4. Settings Modal (`Ctrl+,` — exact `mdeditor-rs` 510×720 scrollable layout, row order, full font picker & all keybinds!)
+    if v.settings.open {
+        HostFfi.fill_rect(h, 0.0, 0.0, win_w, win_h, 0.0, 0x10152070u32)
+        v.hits.push(HitRect { x: 0.0, y: 0.0, w: win_w, h: win_h, kind: .SettingsBackdrop, cursor: CUR_DEFAULT })
+
+        let mw: f64 = if win_w - 24.0 < 510.0 { win_w - 24.0 } else { 510.0 }
+        let mh: f64 = if win_h - 24.0 < 720.0 { win_h - 24.0 } else { 720.0 }
+        let mx = (win_w - mw) * 0.5
+        let my = (win_h - mh) * 0.5
+        v.hits.push(HitRect { x: mx, y: my, w: mw, h: mh, kind: .SettingsBtn { action: "noop" }, cursor: CUR_DEFAULT })
+        HostFfi.fill_rect(h, mx, my, mw, mh, 12.0, theme.bg.pack())
+        HostFfi.stroke_rect(h, mx, my, mw, mh, 12.0, 1.0, theme.border.pack())
+
+        let hsp = std.bytes.Bytes.with_capacity(24u64)
+        push_span_rec(mut hsp, 0u64, 8u64, theme.fg.pack(), 0u32, SPAN_SEMIBOLD)
+        let _ = HostFfi.text_draw(h, mx + 20.0, my + 16.0, "Settings", hsp.view_of(), 200.0, 16.0, 0u64, 0u64, theme.fg.pack())
+        let _ = HostFfi.text_draw(h, mx + mw - 180.0, my + 18.0, "v${mdcore.VERSION}", empty_spans, 160.0, 12.0, 1u64, 2u64, theme.muted.pack())
+        HostFfi.draw_line(h, mx, my + 48.0, mx + mw, my + 48.0, 1.0, theme.border.pack(), 0.0)
+
+        let body_top = my + 52.0
+        let footer_top = my + mh - 56.0
+        let body_h = footer_top - body_top
+
+        HostFfi.clip_push(h, mx + 1.0, body_top, mw - 2.0, body_h)
+
+        if v.settings.font_picker_target != 0u8 {
+            // Full-height scrollable Font Picker view with Back button & case-insensitive filter
+            let title = if v.settings.font_picker_target == 1u8 { "Reading & interface font" } else { "Source & code font" }
+            let _ = HostFfi.text_draw(h, mx + 20.0, body_top + 8.0, title, empty_spans, mw - 120.0, 14.0, 0u64, 0u64, theme.fg.pack())
+            HostFfi.fill_rect(h, mx + mw - 84.0, body_top + 4.0, 64.0, 26.0, 5.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(h, mx + mw - 84.0, body_top + 8.0, "Back", empty_spans, 64.0, 13.0, 0u64, 1u64, theme.fg.pack())
+            v.hits.push(HitRect { x: mx + mw - 84.0, y: body_top + 4.0, w: 64.0, h: 26.0, kind: .SettingsBtn { action: "font_back" }, cursor: CUR_POINTER })
+
+            let fl = v.settings.font_filter
+            let fl_lbl = if fl.is_empty() { "Type to filter fonts" } else { "Filter: ${fl}" }
+            let _ = HostFfi.text_draw(h, mx + 20.0, body_top + 38.0, fl_lbl, empty_spans, mw - 40.0, 13.0, 0u64, 0u64, if fl.is_empty() { theme.muted.pack() } else { theme.link.pack() })
+            HostFfi.draw_line(h, mx + 20.0, body_top + 62.0, mx + mw - 20.0, body_top + 62.0, 1.0, theme.border.pack(), 0.0)
+
+            let list_top = body_top + 68.0
+            let fy = list_top - v.settings.font_scroll_y
+            HostFfi.clip_push(h, mx + 12.0, list_top, mw - 24.0, footer_top - list_top - 4.0)
+
+            let auto_sel = (v.settings.font_picker_target == 1u8 && v.settings.draft.ui_font.is_none())
+                || (v.settings.font_picker_target == 2u8 && v.settings.draft.mono_font.is_none())
+            if fy + 26.0 >= list_top && fy <= footer_top {
+                if auto_sel { HostFfi.fill_rect(h, mx + 16.0, fy, mw - 32.0, 26.0, 5.0, theme.selection.pack()) }
+                let _ = HostFfi.text_draw(h, mx + 24.0, fy + 4.0, "Automatic", empty_spans, mw - 48.0, 13.5, 0u64, 0u64, if auto_sel { theme.link.pack() } else { theme.fg.pack() })
+                v.hits.push(HitRect { x: mx + 16.0, y: fy, w: mw - 32.0, h: 26.0, kind: .SettingsBtn { action: "font_auto" }, cursor: CUR_POINTER })
+            }
+            fy = fy + 28.0
+
+            let low_q = mdcore.ascii_lower(fl)
+            let cur_pick = if v.settings.font_picker_target == 1u8 { v.settings.draft.ui_font } else { v.settings.draft.mono_font }
+            for fname in v.settings.all_fonts {
+                if !low_q.is_empty() && !mdcore.ascii_lower(fname).contains(low_q) { continue }
+                if fy + 26.0 >= list_top && fy <= footer_top {
+                    let is_sel = cur_pick == .Some(fname.clone())
+                    let fhov = v.hover_x >= mx + 16.0 && v.hover_x <= mx + mw - 16.0 && v.hover_y >= fy && v.hover_y <= fy + 26.0
+                    if is_sel { HostFfi.fill_rect(h, mx + 16.0, fy, mw - 32.0, 26.0, 5.0, theme.selection.pack()) }
+                    else if fhov { HostFfi.fill_rect(h, mx + 16.0, fy, mw - 32.0, 26.0, 5.0, theme.hover.pack()) }
+                    let _ = HostFfi.text_draw(h, mx + 24.0, fy + 4.0, fname, empty_spans, mw - 48.0, 13.5, 0u64, 0u64, if is_sel { theme.link.pack() } else { theme.fg.pack() })
+                    v.hits.push(HitRect { x: mx + 16.0, y: fy, w: mw - 32.0, h: 26.0, kind: .SettingsBtn { action: "font_set:${fname}" }, cursor: CUR_POINTER })
+                }
+                fy = fy + 28.0
+            }
+            HostFfi.clip_pop(h)
+        } else {
+            // Exact Rust row order: Theme -> Zoom -> UI Font -> Mono Font -> Tab title length -> Vim mode -> Keybinds
+            let y = body_top + 10.0 - v.settings.scroll_y
+
+            // 1. Theme
+            let _ = HostFfi.text_draw(h, mx + 20.0, y + 4.0, "Theme", empty_spans, 140.0, 14.0, 0u64, 0u64, theme.fg.pack())
+            let modes: [(str, str, mdcore.ThemeMode); 3] = [
+                ("System", "theme_system", .System),
+                ("Light", "theme_light", .Light),
+                ("Dark", "theme_dark", .Dark),
+            ]
+            for mi in 0u64..3u64 {
+                let bx = mx + 216.0 + mi.to_f64() * 92.0
+                let sel = v.settings.draft.theme == modes[mi].2
+                HostFfi.fill_rect(h, bx, y, 84.0, 28.0, 6.0, if sel { theme.selection.pack() } else { theme.code_bg.pack() })
+                let _ = HostFfi.text_draw(h, bx, y + 5.0, modes[mi].0, empty_spans, 84.0, 13.0, 0u64, 1u64, if sel { theme.link.pack() } else { theme.fg.pack() })
+                if y >= body_top - 28.0 && y <= footer_top {
+                    v.hits.push(HitRect { x: bx, y, w: 84.0, h: 28.0, kind: .SettingsBtn { action: modes[mi].1.clone() }, cursor: CUR_POINTER })
+                }
+            }
+
+            // 2. Zoom
+            y = y + 42.0
+            let _ = HostFfi.text_draw(h, mx + 20.0, y + 4.0, "Zoom", empty_spans, 140.0, 14.0, 0u64, 0u64, theme.fg.pack())
+            HostFfi.fill_rect(h, mx + 216.0, y, 30.0, 28.0, 6.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(h, mx + 216.0, y + 4.0, "−", empty_spans, 30.0, 15.0, 0u64, 1u64, theme.fg.pack())
+            let _ = HostFfi.text_draw(h, mx + 250.0, y + 5.0, "${v.settings.draft.zoom}%", empty_spans, 58.0, 13.5, 1u64, 1u64, theme.fg.pack())
+            HostFfi.fill_rect(h, mx + 312.0, y, 30.0, 28.0, 6.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(h, mx + 312.0, y + 4.0, "+", empty_spans, 30.0, 15.0, 0u64, 1u64, theme.fg.pack())
+            HostFfi.fill_rect(h, mx + 354.0, y, 60.0, 28.0, 6.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(h, mx + 354.0, y + 5.0, "Reset", empty_spans, 60.0, 12.5, 0u64, 1u64, theme.muted.pack())
+            if y >= body_top - 28.0 && y <= footer_top {
+                v.hits.push(HitRect { x: mx + 216.0, y, w: 30.0, h: 28.0, kind: .SettingsBtn { action: "zoom_dec" }, cursor: CUR_POINTER })
+                v.hits.push(HitRect { x: mx + 312.0, y, w: 30.0, h: 28.0, kind: .SettingsBtn { action: "zoom_inc" }, cursor: CUR_POINTER })
+                v.hits.push(HitRect { x: mx + 354.0, y, w: 60.0, h: 28.0, kind: .SettingsBtn { action: "zoom_reset" }, cursor: CUR_POINTER })
+            }
+
+            // 3. Reading & interface font
+            y = y + 42.0
+            let _ = HostFfi.text_draw(h, mx + 20.0, y + 4.0, "Reading & interface font", empty_spans, 192.0, 14.0, 0u64, 0u64, theme.fg.pack())
+            let uif = v.settings.draft.ui_font ?? "Automatic"
+            HostFfi.fill_rect(h, mx + 216.0, y, 272.0, 28.0, 6.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(h, mx + 226.0, y + 5.0, uif, empty_spans, 252.0, 13.0, 0u64, 0u64, theme.fg.pack())
+            if y >= body_top - 28.0 && y <= footer_top {
+                v.hits.push(HitRect { x: mx + 216.0, y, w: 272.0, h: 28.0, kind: .SettingsBtn { action: "pick_ui_font" }, cursor: CUR_POINTER })
+            }
+
+            // 4. Source & code font
+            y = y + 38.0
+            let _ = HostFfi.text_draw(h, mx + 20.0, y + 4.0, "Source & code font", empty_spans, 192.0, 14.0, 0u64, 0u64, theme.fg.pack())
+            let monof = v.settings.draft.mono_font ?? "Automatic"
+            HostFfi.fill_rect(h, mx + 216.0, y, 272.0, 28.0, 6.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(h, mx + 226.0, y + 5.0, monof, empty_spans, 252.0, 13.0, 0u64, 0u64, theme.fg.pack())
+            if y >= body_top - 28.0 && y <= footer_top {
+                v.hits.push(HitRect { x: mx + 216.0, y, w: 272.0, h: 28.0, kind: .SettingsBtn { action: "pick_mono_font" }, cursor: CUR_POINTER })
+            }
+
+            // 5. Tab title length (±1 step!)
+            y = y + 42.0
+            let _ = HostFfi.text_draw(h, mx + 20.0, y + 4.0, "Tab title length", empty_spans, 180.0, 14.0, 0u64, 0u64, theme.fg.pack())
+            HostFfi.fill_rect(h, mx + 216.0, y, 30.0, 28.0, 6.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(h, mx + 216.0, y + 4.0, "−", empty_spans, 30.0, 15.0, 0u64, 1u64, theme.fg.pack())
+            let _ = HostFfi.text_draw(h, mx + 250.0, y + 5.0, "${v.settings.draft.tab_title_limit}", empty_spans, 58.0, 13.5, 1u64, 1u64, theme.fg.pack())
+            HostFfi.fill_rect(h, mx + 312.0, y, 30.0, 28.0, 6.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(h, mx + 312.0, y + 4.0, "+", empty_spans, 30.0, 15.0, 0u64, 1u64, theme.fg.pack())
+            HostFfi.fill_rect(h, mx + 354.0, y, 60.0, 28.0, 6.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(h, mx + 354.0, y + 5.0, "Reset", empty_spans, 60.0, 12.5, 0u64, 1u64, theme.muted.pack())
+            if y >= body_top - 28.0 && y <= footer_top {
+                v.hits.push(HitRect { x: mx + 216.0, y, w: 30.0, h: 28.0, kind: .SettingsBtn { action: "tablen_dec" }, cursor: CUR_POINTER })
+                v.hits.push(HitRect { x: mx + 312.0, y, w: 30.0, h: 28.0, kind: .SettingsBtn { action: "tablen_inc" }, cursor: CUR_POINTER })
+                v.hits.push(HitRect { x: mx + 354.0, y, w: 60.0, h: 28.0, kind: .SettingsBtn { action: "tablen_reset" }, cursor: CUR_POINTER })
+            }
+
+            // 6. Vim mode (+ hint line when On)
+            y = y + 42.0
+            let _ = HostFfi.text_draw(h, mx + 20.0, y + 4.0, "Vim mode", empty_spans, 140.0, 14.0, 0u64, 0u64, theme.fg.pack())
+            let vim_on = v.settings.draft.vim_mode
+            HostFfi.fill_rect(h, mx + 216.0, y, 68.0, 28.0, 6.0, if !vim_on { theme.selection.pack() } else { theme.code_bg.pack() })
+            let _ = HostFfi.text_draw(h, mx + 216.0, y + 5.0, "Off", empty_spans, 68.0, 13.0, 0u64, 1u64, if !vim_on { theme.link.pack() } else { theme.fg.pack() })
+            HostFfi.fill_rect(h, mx + 292.0, y, 68.0, 28.0, 6.0, if vim_on { theme.selection.pack() } else { theme.code_bg.pack() })
+            let _ = HostFfi.text_draw(h, mx + 292.0, y + 5.0, "On", empty_spans, 68.0, 13.0, 0u64, 1u64, if vim_on { theme.link.pack() } else { theme.fg.pack() })
+            if y >= body_top - 28.0 && y <= footer_top {
+                v.hits.push(HitRect { x: mx + 216.0, y, w: 68.0, h: 28.0, kind: .SettingsBtn { action: "vim_off" }, cursor: CUR_POINTER })
+                v.hits.push(HitRect { x: mx + 292.0, y, w: 68.0, h: 28.0, kind: .SettingsBtn { action: "vim_on" }, cursor: CUR_POINTER })
+            }
+            if vim_on {
+                y = y + 34.0
+                let _ = HostFfi.text_draw(h, mx + 20.0, y, "i Insert · R Replace · v / V / Ctrl+V Visual · : Command · Esc Normal", empty_spans, mw - 40.0, 12.5, 0u64, 0u64, theme.muted.pack())
+            }
+
+            // 7. Keybinds section (ALL commands, formatted labels, custom tint, validation error!)
+            y = y + 36.0
+            HostFfi.draw_line(h, mx + 20.0, y - 6.0, mx + mw - 20.0, y - 6.0, 1.0, theme.border.pack(), 0.0)
+            let _ = HostFfi.text_draw(h, mx + 20.0, y + 2.0, "Keybinds", empty_spans, 140.0, 14.0, 0u64, 0u64, theme.fg.pack())
+            HostFfi.fill_rect(h, mx + mw - 96.0, y, 76.0, 24.0, 5.0, theme.code_bg.pack())
+            let _ = HostFfi.text_draw(h, mx + mw - 96.0, y + 4.0, "Reset all", empty_spans, 76.0, 12.0, 0u64, 1u64, theme.muted.pack())
+            if y >= body_top - 24.0 && y <= footer_top {
+                v.hits.push(HitRect { x: mx + mw - 96.0, y, w: 76.0, h: 24.0, kind: .SettingsBtn { action: "reset_keybinds" }, cursor: CUR_POINTER })
+            }
+
+            if v.settings.error_msg is .Some(err) {
+                y = y + 28.0
+                let _ = HostFfi.text_draw(h, mx + 20.0, y, err, empty_spans, mw - 40.0, 12.5, 0u64, 0u64, theme.caution.pack())
+            }
+
+            let kb_rows: Vec<(str, str)> = [
+                ("New file", "ctrl-n"),
+                ("Open file", "ctrl-o"),
+                ("Save", "ctrl-s"),
+                ("Save As", "ctrl-shift-s"),
+                ("Source / Preview", "ctrl-e"),
+                ("Close tab", "ctrl-w"),
+                ("Next tab", "ctrl-tab"),
+                ("Next tab (alt)", "ctrl-pagedown"),
+                ("Previous tab", "ctrl-shift-tab"),
+                ("Previous tab (alt)", "ctrl-pageup"),
+                ("Reload", "ctrl-r"),
+                ("Reload (alt)", "f5"),
+                ("Zoom in", "ctrl-+"),
+                ("Zoom in (alt)", "ctrl-="),
+                ("Zoom out", "ctrl--"),
+                ("Settings", "ctrl-,"),
+                ("Quit", "ctrl-q"),
+            ]
+            if vim_on {
+                kb_rows.push(("Vim page down", "ctrl-j"))
+                kb_rows.push(("Vim page up", "ctrl-k"))
+            }
+            y = y + 30.0
+            for kr in kb_rows {
+                if y + 26.0 >= body_top && y <= footer_top {
+                    let _ = HostFfi.text_draw(h, mx + 20.0, y + 4.0, kr.0, empty_spans, 190.0, 13.0, 0u64, 0u64, theme.muted.pack())
+                    let is_rec = v.settings.recording_keybind == .Some(kr.1.clone())
+                    let eff = v.settings.draft.effective_binding(kr.1)
+                    let is_custom = v.settings.draft.keybinds.contains(kr.1)
+                    let lbl = if is_rec { "Press keys…" } else { mdcore.format_stroke_label(eff) }
+                    HostFfi.fill_rect(h, mx + 216.0, y, 170.0, 24.0, 5.0, if is_rec { theme.selection.pack() } else { theme.code_bg.pack() })
+                    let txt_col = if is_rec || is_custom { theme.link.pack() } else { theme.fg.pack() }
+                    let _ = HostFfi.text_draw(h, mx + 224.0, y + 4.0, lbl, empty_spans, 154.0, 12.5, 1u64, 0u64, txt_col)
+                    v.hits.push(HitRect { x: mx + 216.0, y, w: 170.0, h: 24.0, kind: .SettingsBtn { action: "rec_kb:${kr.1}" }, cursor: CUR_POINTER })
+                }
+                y = y + 28.0
+            }
+        }
+        HostFfi.clip_pop(h)
+
+        // Footer: Cancel & Save (selection/link styling matching mdeditor-rs)
+        let by = footer_top + 12.0
+        HostFfi.draw_line(h, mx, footer_top, mx + mw, footer_top, 1.0, theme.border.pack(), 0.0)
+        HostFfi.fill_rect(h, mx + mw - 188.0, by, 78.0, 30.0, 6.0, theme.code_bg.pack())
+        let _ = HostFfi.text_draw(h, mx + mw - 188.0, by + 6.0, "Cancel", empty_spans, 78.0, 13.5, 0u64, 1u64, theme.fg.pack())
+        v.hits.push(HitRect { x: mx + mw - 188.0, y: by, w: 78.0, h: 30.0, kind: .SettingsBtn { action: "cancel" }, cursor: CUR_POINTER })
+
+        HostFfi.fill_rect(h, mx + mw - 98.0, by, 78.0, 30.0, 6.0, theme.selection.pack())
+        let _ = HostFfi.text_draw(h, mx + mw - 98.0, by + 6.0, "Save", empty_spans, 78.0, 13.5, 0u64, 1u64, theme.link.pack())
+        v.hits.push(HitRect { x: mx + mw - 98.0, y: by, w: 78.0, h: 30.0, kind: .SettingsBtn { action: "save" }, cursor: CUR_POINTER })
+    }
+}
+
+/// Render one complete frame of the Viewer.
+pub fn render_viewer(mut v: Viewer) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, HostFfi } {
+    let win_w = HostFfi.width(v.host).to_f64()
+    let win_h = HostFfi.height(v.host).to_f64()
+    if win_w <= 0.0 || win_h <= 0.0 { return }
+
+    if HostFfi.begin_frame(v.host, v.theme.bg.pack()) == 0u64 { return }
+    v.hits.clear()
+    v.text_hits.clear()
+
+    if v.tabs.items.is_empty() {
+        draw_empty_state(v, win_w, win_h)
+    } else {
+        let notice_h = draw_notice_banner(mut v, win_w)
+        let vp_top = TOOLBAR_H + notice_h
+        match v.tabs.items[v.tabs.active].mode {
+            .Preview => draw_preview(mut v, win_w, win_h, vp_top),
+            .Source => draw_source(mut v, win_w, win_h, vp_top),
+        }
+    }
+    draw_toolbar(mut v, win_w)
+    draw_overlays(mut v, win_w, win_h)
+    HostFfi.end_frame(v.host)
+
+    if !v.first_frame_done {
+        v.first_frame_done = true
+        if std.sys.Env.var("MDVIEW_DUMP_PNG") is .Some(png_path) && !png_path.is_empty() {
+            let _ = HostFfi.save_png(v.host, png_path)
+        }
+        if v.trace_startup > 0u8 {
+            let dt_ms = (HostFfi.now_ns() - v.start_ns).to_f64() / 1000000.0
+            std.sys.Stdio.eprintln("first frame: ${dt_ms}ms")
+            if v.trace_startup == 2u8 {
+                v.should_quit = true
+            }
+        }
+    }
+}

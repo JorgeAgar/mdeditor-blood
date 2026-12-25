@@ -1,0 +1,469 @@
+namespace mdcore
+
+pub const MAX_HISTORY_ENTRIES: u64 = 4096u64
+pub const MAX_HISTORY_BYTES: u64 = 8388608u64
+
+@derive(Copy, Eq, Show)
+pub enum VirtualLine {
+    None
+    EmptyBody { at: u64 }
+    AfterFence { at: u64 }
+}
+
+@derive(Eq, Show)
+pub struct EditOp {
+    pub start: u64
+    pub old_text: str
+    pub new_text: str
+    pub caret_before: u64
+    pub caret_after: u64
+    pub rev_before: u64
+    pub rev_after: u64
+    pub coalescable: bool
+}
+
+pub struct Buffer {
+    pub text: str
+    pub saved_text: str
+    pub line_starts: Vec<u64>
+    pub undo_stack: Vec<EditOp>
+    pub redo_stack: Vec<EditOp>
+    pub history_bytes: u64
+    pub rev: u64
+    pub next_rev: u64
+    pub saved_rev: u64
+    pub last_touched_newline: bool
+    pub vline: VirtualLine
+}
+
+priv fn compute_line_starts(s: str) -> Vec<u64> {
+    let b: [u8] = s
+    let out: Vec<u64> = Vec.with_capacity<u64>(b.len() / 40u64 + 4u64)
+    out.push(0u64)
+    for i in 0u64..b.len() {
+        if b[i] == '\n' {
+            out.push(i + 1u64)
+        }
+    }
+    out
+}
+
+pub fn Buffer.from_text(text: str) -> Buffer {
+    let ls = compute_line_starts(text)
+    Buffer {
+        saved_text: text.clone(),
+        text: text.clone(),
+        line_starts: move ls,
+        undo_stack: Vec.new<EditOp>(),
+        redo_stack: Vec.new<EditOp>(),
+        history_bytes: 0u64,
+        rev: 0u64,
+        next_rev: 1u64,
+        saved_rev: 0u64,
+        last_touched_newline: false,
+        vline: .None,
+    }
+}
+
+pub fn Buffer.empty() -> Buffer {
+    Buffer.from_text("")
+}
+
+pub fn Buffer.is_dirty(buf: Buffer) -> bool {
+    buf.rev != buf.saved_rev
+}
+
+pub fn Buffer.mark_saved(mut buf: Buffer) {
+    buf.saved_text = buf.text.clone()
+    buf.saved_rev = buf.rev
+}
+
+/// Detect CRLF vs LF line ending convention of the buffer (matching `mdeditor-rs`).
+pub fn Buffer.line_ending(buf: Buffer) -> str {
+    let b: [u8] = buf.text
+    if std.bytes.find(b, 0u64, b.len(), b"\r\n") < b.len() { "\r\n" } else { "\n" }
+}
+
+pub fn Buffer.line_count(buf: Buffer) -> u64 {
+    buf.line_starts.len()
+}
+
+pub fn Buffer.line_start(buf: Buffer, line: u64) -> u64 {
+    if line < buf.line_starts.len() { buf.line_starts[line] } else { buf.text.len() }
+}
+
+pub fn Buffer.line_end(buf: Buffer, line: u64) -> u64 {
+    let n = buf.line_starts.len()
+    if line + 1u64 < n {
+        let next = buf.line_starts[line + 1u64]
+        let end = if next > 0u64 { next - 1u64 } else { 0u64 }
+        let b: [u8] = buf.text
+        if end > buf.line_starts[line] && b[end - 1u64] == '\r' { end - 1u64 } else { end }
+    } else {
+        let end = buf.text.len()
+        let b: [u8] = buf.text
+        let st = buf.line_start(line)
+        if end > st && b[end - 1u64] == '\r' { end - 1u64 } else { end }
+    }
+}
+
+pub fn Buffer.line_text(buf: Buffer, line: u64) -> str {
+    let s = buf.line_start(line)
+    let e = buf.line_end(line)
+    if s < e && e <= buf.text.len() { buf.text[s..e].clone() } else { "" }
+}
+
+/// Binary search for the 0-based line containing byte offset `offset`.
+pub fn Buffer.line_at_offset(buf: Buffer, offset: u64) -> u64 {
+    let n = buf.line_starts.len()
+    if n <= 1u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if buf.line_starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+pub fn Buffer.clamp_boundary(buf: Buffer, offset: u64) -> u64 {
+    let clamped = if offset > buf.text.len() { buf.text.len() } else { offset }
+    buf.text.floor_char_boundary(clamped)
+}
+
+pub fn Buffer.prev_char(buf: Buffer, offset: u64) -> u64 {
+    let pos = buf.clamp_boundary(offset)
+    if pos == 0u64 { return 0u64 }
+    std.text.char_start_before(buf.text, pos)
+}
+
+pub fn Buffer.next_char(buf: Buffer, offset: u64) -> u64 {
+    let pos = buf.clamp_boundary(offset)
+    if pos >= buf.text.len() { return buf.text.len() }
+    let dec = std.text.decode_char(buf.text, pos)
+    pos + dec.len
+}
+
+priv fn is_buf_word_cp(cp: u32) -> bool {
+    if cp == 95u32 { return true } // '_'
+    if cp >= 48u32 && cp <= 57u32 { return true }
+    if cp >= 65u32 && cp <= 90u32 { return true }
+    if cp >= 97u32 && cp <= 122u32 { return true }
+    if cp >= 0xC0u32 && cp <= 0x024Fu32 && cp != 0xD7u32 && cp != 0xF7u32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x1FFFu32 { return true }
+    if cp >= 0x3040u32 && cp <= 0x9FFFu32 { return true }
+    false
+}
+
+priv fn is_buf_ws_cp(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 0xA0u32
+}
+
+/// Move one word left (matching `mdeditor-rs` Ctrl+Left / Ctrl+Backspace).
+pub fn Buffer.word_left(buf: Buffer, offset: u64) -> u64 {
+    let pos = buf.clamp_boundary(offset)
+    if pos == 0u64 { return 0u64 }
+    let ln = buf.line_at_offset(pos)
+    let ls = buf.line_start(ln)
+    if pos == ls {
+        return buf.line_end(ln - 1u64)
+    }
+    let p = pos
+    // Skip trailing whitespace on this line
+    while p > ls {
+        let prev = std.text.char_start_before(buf.text, p)
+        let cp = std.text.decode_char(buf.text, prev).c + 0u32
+        if !is_buf_ws_cp(cp) { break }
+        p = prev
+    }
+    if p == ls { return ls }
+    let prev0 = std.text.char_start_before(buf.text, p)
+    let cp0 = std.text.decode_char(buf.text, prev0).c + 0u32
+    let want_word = is_buf_word_cp(cp0)
+    while p > ls {
+        let prev = std.text.char_start_before(buf.text, p)
+        let cp = std.text.decode_char(buf.text, prev).c + 0u32
+        if is_buf_ws_cp(cp) || is_buf_word_cp(cp) != want_word { break }
+        p = prev
+    }
+    p
+}
+
+/// Move one word right (matching `mdeditor-rs` Ctrl+Right / Ctrl+Delete).
+pub fn Buffer.word_right(buf: Buffer, offset: u64) -> u64 {
+    let pos = buf.clamp_boundary(offset)
+    let n = buf.text.len()
+    if pos >= n { return n }
+    let ln = buf.line_at_offset(pos)
+    let le = buf.line_end(ln)
+    if pos >= le {
+        return if ln + 1u64 < buf.line_count() { buf.line_start(ln + 1u64) } else { n }
+    }
+    let p = pos
+    while p < le {
+        let dec = std.text.decode_char(buf.text, p)
+        if !is_buf_ws_cp(dec.c + 0u32) { break }
+        p = p + dec.len
+    }
+    if p >= le { return le }
+    let dec0 = std.text.decode_char(buf.text, p)
+    let want_word = is_buf_word_cp(dec0.c + 0u32)
+    while p < le {
+        let dec = std.text.decode_char(buf.text, p)
+        let cp = dec.c + 0u32
+        if is_buf_ws_cp(cp) || is_buf_word_cp(cp) != want_word { break }
+        p = p + dec.len
+    }
+    p
+}
+
+priv fn splice_str(s: str, start: u64, end: u64, insert: str) -> str {
+    let sb: [u8] = s
+    let ib: [u8] = insert
+    let out = std.bytes.Bytes.with_capacity(sb.len() - (end - start) + ib.len())
+    out.push_bytes(sb[0u64..start])
+    out.push_bytes(ib)
+    out.push_bytes(sb[end..sb.len()])
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn has_newline(s: str) -> bool {
+    let b: [u8] = s
+    std.bytes.find_byte(b, 0u64, b.len(), '\n') < b.len()
+}
+
+/// Materialize an active `VirtualLine` on the first edit, returning adjusted `(start, end, insert)`.
+pub fn Buffer.materialize_vline(mut buf: Buffer, insert: str, caret_before: u64) -> Option<u64> {
+    let nl = buf.line_ending()
+    match buf.vline {
+        .None => .None,
+        .EmptyBody { at } => {
+            buf.vline = .None
+            let full = "${insert}${nl}"
+            let _ = buf.edit(at, at, full, caret_before, false)
+            .Some(at + insert.len())
+        }
+        .AfterFence { at } => {
+            buf.vline = .None
+            let full = "${nl}${insert}"
+            let after = buf.edit(at, at, full, caret_before, false)
+            .Some(after)
+        }
+    }
+}
+
+/// Apply an edit replacing `[start, end)` with `insert`. Returns the new caret position.
+pub fn Buffer.edit(
+    mut buf: Buffer,
+    start_raw: u64,
+    end_raw: u64,
+    insert: str,
+    caret_before: u64,
+    coalesce: bool,
+) -> u64 {
+    let start = buf.clamp_boundary(start_raw)
+    let end = buf.clamp_boundary(if end_raw < start { start } else { end_raw })
+    let old_text = if start < end { buf.text[start..end].clone() } else { "" }
+    if old_text == insert { return start + insert.len() }
+
+    buf.vline = .None
+    buf.last_touched_newline = has_newline(old_text) || has_newline(insert)
+    buf.text = splice_str(buf.text, start, end, insert)
+    buf.line_starts = compute_line_starts(buf.text)
+    let caret_after = start + insert.len()
+
+    // Subtract dropped redo entries from history_bytes before clearing!
+    for rop in buf.redo_stack {
+        let rsz = rop.old_text.len() + rop.new_text.len()
+        if buf.history_bytes > rsz { buf.history_bytes = buf.history_bytes - rsz } else { buf.history_bytes = 0u64 }
+    }
+    buf.redo_stack.clear()
+
+    let rev_before = buf.rev
+    let rev_after = buf.next_rev
+    buf.next_rev = buf.next_rev + 1u64
+    buf.rev = rev_after
+
+    // Coalesce adjacent single-character typing edits when not crossing a save boundary
+    let merged = false
+    let un = buf.undo_stack.len()
+    if coalesce && un > 0u64 && rev_before != buf.saved_rev {
+        let last = buf.undo_stack[un - 1u64].clone()
+        if last.coalescable && !buf.last_touched_newline {
+            if old_text.is_empty() && last.old_text.is_empty() && start == last.start + last.new_text.len() {
+                let combined_new = "${last.new_text}${insert}"
+                buf.history_bytes = buf.history_bytes + insert.len()
+                buf.undo_stack[un - 1u64] = EditOp {
+                    start: last.start,
+                    old_text: "",
+                    new_text: move combined_new,
+                    caret_before: last.caret_before,
+                    caret_after,
+                    rev_before: last.rev_before,
+                    rev_after,
+                    coalescable: true,
+                }
+                merged = true
+            } else if insert.is_empty() && last.new_text.is_empty() && end == last.start {
+                let combined_old = "${old_text}${last.old_text}"
+                buf.history_bytes = buf.history_bytes + old_text.len()
+                buf.undo_stack[un - 1u64] = EditOp {
+                    start,
+                    old_text: move combined_old,
+                    new_text: "",
+                    caret_before: last.caret_before,
+                    caret_after,
+                    rev_before: last.rev_before,
+                    rev_after,
+                    coalescable: true,
+                }
+                merged = true
+            }
+        }
+    }
+
+    if !merged {
+        let sz = old_text.len() + insert.len()
+        buf.history_bytes = buf.history_bytes + sz
+        buf.undo_stack.push(EditOp {
+            start,
+            old_text: move old_text,
+            new_text: insert.clone(),
+            caret_before,
+            caret_after,
+            rev_before,
+            rev_after,
+            coalescable: coalesce,
+        })
+        while buf.undo_stack.len() > 1u64 && (buf.undo_stack.len() > MAX_HISTORY_ENTRIES || buf.history_bytes > MAX_HISTORY_BYTES) {
+            let dropped = buf.undo_stack[0u64].old_text.len() + buf.undo_stack[0u64].new_text.len()
+            if buf.history_bytes > dropped { buf.history_bytes = buf.history_bytes - dropped } else { buf.history_bytes = 0u64 }
+            let old_stack = std.mem.take(mut buf.undo_stack)
+            let trimmed: Vec<EditOp> = Vec.with_capacity<EditOp>(old_stack.len() - 1u64)
+            let k: u64 = 0u64
+            for op in move old_stack {
+                if k > 0u64 { trimmed.push(move op) }
+                k = k + 1u64
+            }
+            buf.undo_stack = move trimmed
+        }
+    }
+
+    caret_after
+}
+
+/// Collapse all undo entries pushed since `mark_len` (e.g. a Vim Insert session) into one single undo op,
+/// without crossing `saved_rev`.
+pub fn Buffer.join_typing(mut buf: Buffer, mark_len: u64) {
+    let n = buf.undo_stack.len()
+    if n <= mark_len + 1u64 { return }
+    // Ensure we never collapse across saved_rev
+    for i in mark_len..n {
+        if i > mark_len && buf.undo_stack[i].rev_before == buf.saved_rev { return }
+    }
+    // Replay backwards from current text to reconstruct exact old_text for the combined range
+    let cur = buf.text.clone()
+    let min_start = buf.undo_stack[mark_len].start
+    let max_new_end = buf.undo_stack[mark_len].start + buf.undo_stack[mark_len].new_text.len()
+    let first_caret = buf.undo_stack[mark_len].caret_before
+    let first_rev = buf.undo_stack[mark_len].rev_before
+    let last_caret = buf.undo_stack[n - 1u64].caret_after
+    let last_rev = buf.undo_stack[n - 1u64].rev_after
+
+    // Walk backwards reconstructing the exact text at `mark_len`
+    let before_txt = cur.clone()
+    let i = n
+    while i > mark_len {
+        i = i - 1u64
+        let op = buf.undo_stack[i]
+        let end = op.start + op.new_text.len()
+        if end <= before_txt.len() {
+            before_txt = splice_str(before_txt, op.start, end, op.old_text)
+        }
+        if op.start < min_start { min_start = op.start }
+    }
+    // Find minimal common prefix/suffix between `before_txt` and `cur`
+    let bb: [u8] = before_txt
+    let cb: [u8] = cur
+    let p: u64 = 0u64
+    let min_l = if bb.len() < cb.len() { bb.len() } else { cb.len() }
+    while p < min_l && bb[p] == cb[p] { p = p + 1u64 }
+    p = before_txt.floor_char_boundary(p)
+    let bs = bb.len()
+    let cs = cb.len()
+    while bs > p && cs > p && bb[bs - 1u64] == cb[cs - 1u64] {
+        bs = bs - 1u64
+        cs = cs - 1u64
+    }
+    while bs < bb.len() && !before_txt.is_char_boundary(bs) { bs = bs + 1u64; cs = cs + 1u64 }
+    let _ = max_new_end
+    let old_slice = if p < bs { before_txt[p..bs].clone() } else { "" }
+    let new_slice = if p < cs { cur[p..cs].clone() } else { "" }
+
+    // Pop entries down to mark_len and adjust history_bytes
+    while buf.undo_stack.len() > mark_len {
+        let popped: Option<EditOp> = try { .Some(buf.undo_stack.pop()?) } catch { _ => .None }
+        if popped is .Some(op) {
+            let sz = op.old_text.len() + op.new_text.len()
+            if buf.history_bytes > sz { buf.history_bytes = buf.history_bytes - sz } else { buf.history_bytes = 0u64 }
+        } else {
+            break
+        }
+    }
+    if old_slice != new_slice {
+        buf.history_bytes = buf.history_bytes + old_slice.len() + new_slice.len()
+        buf.undo_stack.push(EditOp {
+            start: p,
+            old_text: move old_slice,
+            new_text: move new_slice,
+            caret_before: first_caret,
+            caret_after: last_caret,
+            rev_before: first_rev,
+            rev_after: last_rev,
+            coalescable: false,
+        })
+    } else {
+        buf.rev = first_rev
+    }
+}
+
+/// Break typing coalescing (e.g., on Esc, cursor move, save).
+pub fn Buffer.seal_undo(mut buf: Buffer) {
+    let n = buf.undo_stack.len()
+    if n > 0u64 {
+        let last = buf.undo_stack[n - 1u64].clone()
+        buf.undo_stack[n - 1u64] = EditOp { coalescable: false, ..last }
+    }
+}
+
+pub fn Buffer.undo(mut buf: Buffer) -> Option<u64> {
+    if buf.undo_stack.is_empty() { return .None }
+    let op = buf.undo_stack.pop() ?? EditOp { start: 0u64, old_text: "", new_text: "", caret_before: 0u64, caret_after: 0u64, rev_before: 0u64, rev_after: 0u64, coalescable: false }
+    let end = op.start + op.new_text.len()
+    buf.vline = .None
+    buf.last_touched_newline = has_newline(op.old_text) || has_newline(op.new_text)
+    buf.text = splice_str(buf.text, op.start, end, op.old_text)
+    buf.line_starts = compute_line_starts(buf.text)
+    buf.rev = op.rev_before
+    let caret = op.caret_before
+    buf.redo_stack.push(EditOp { coalescable: false, ..op })
+    .Some(buf.clamp_boundary(caret))
+}
+
+pub fn Buffer.redo(mut buf: Buffer) -> Option<u64> {
+    if buf.redo_stack.is_empty() { return .None }
+    let op = buf.redo_stack.pop() ?? EditOp { start: 0u64, old_text: "", new_text: "", caret_before: 0u64, caret_after: 0u64, rev_before: 0u64, rev_after: 0u64, coalescable: false }
+    let end = op.start + op.old_text.len()
+    buf.vline = .None
+    buf.last_touched_newline = has_newline(op.old_text) || has_newline(op.new_text)
+    buf.text = splice_str(buf.text, op.start, end, op.new_text)
+    buf.line_starts = compute_line_starts(buf.text)
+    buf.rev = op.rev_after
+    let caret = op.caret_after
+    buf.undo_stack.push(EditOp { coalescable: false, ..op })
+    .Some(buf.clamp_boundary(caret))
+}

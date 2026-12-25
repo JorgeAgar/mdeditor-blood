@@ -1,0 +1,11 @@
+Package {
+    name: "mdcore"
+    caps: []
+    deps: [
+        Dep { name: "md", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
+        Dep { name: "math.tex", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

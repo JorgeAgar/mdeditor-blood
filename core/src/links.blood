@@ -1,0 +1,223 @@
+namespace mdcore
+
+@derive(Eq, Show)
+pub enum LinkTarget {
+    Anchor { slug: str }
+    MarkdownFile { path: str, anchor: Option<str> }
+    ExternalUrl { url: str }
+    LocalFile { path: str }
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10u8) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10u8) }
+    else { .None }
+}
+
+pub fn percent_decode(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == '%' && i + 2u64 < n {
+            if hex_val(b[i + 1u64]) is .Some(hi) && hex_val(b[i + 2u64]) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn has_scheme(s: str) -> bool {
+    let b: [u8] = s
+    if s.len() >= 7u64 {
+        let low7 = ascii_lower_str(s[0u64..7u64].clone())
+        if low7 == "mailto:" { return true }
+    }
+    let colon = std.bytes.find(b, 0u64, b.len(), b"://")
+    if colon == 0u64 || colon >= b.len() { return false }
+    for i in 0u64..colon {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_markdown_ext(path: str) -> bool {
+    let low = ascii_lower_str(path)
+    low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdown") || low.ends_with(".mkd") || low.ends_with(".mdx")
+}
+
+/// Percent-encode a local path as a valid `file://` URL (preserving `/` and unreserved ASCII).
+pub fn file_url(path: str) -> str {
+    let b: [u8] = path
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    out.push_str("file://")
+    let hex: [u8] = "0123456789ABCDEF"
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
+        if ok {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 0x0fu8).to_u64()])
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "file://${path}"
+}
+
+pub fn classify_link(raw: str, base_dir: str) -> LinkTarget {
+    let s = raw.trim()
+    if s.starts_with("#") {
+        let slug = percent_decode(s[1u64..s.len()].clone())
+        return .Anchor { slug: ascii_lower_str(slug) }
+    }
+    if has_scheme(s) {
+        return .ExternalUrl { url: s }
+    }
+    // Split optional #anchor before percent-decoding each piece separately
+    let sb: [u8] = s
+    let hash = std.bytes.find_byte(sb, 0u64, sb.len(), '#')
+    let raw_path = if hash < sb.len() { s[0u64..hash].clone() } else { s.clone() }
+    let anchor: Option<str> = if hash < sb.len() && hash + 1u64 < sb.len() {
+        .Some(ascii_lower_str(percent_decode(s[hash + 1u64..sb.len()].clone())))
+    } else {
+        .None
+    }
+    let decoded_path = percent_decode(raw_path)
+    let resolved = if decoded_path.starts_with("/") || base_dir.is_empty() {
+        decoded_path
+    } else {
+        std.path.normalize(std.path.join(base_dir, decoded_path))
+    }
+    if is_markdown_ext(resolved) {
+        .MarkdownFile { path: move resolved, anchor }
+    } else {
+        .LocalFile { path: move resolved }
+    }
+}
+
+priv fn block_has_heading(blk: Block, target_slug: str) -> bool {
+    match blk {
+        .Heading { slug, .. } => ascii_lower_str(slug) == target_slug,
+        .Quote { blocks, .. } => {
+            for b in blocks {
+                if block_has_heading(b, target_slug) { return true }
+            }
+            false
+        }
+        .List { items, .. } => {
+            for it in items {
+                for b in it.blocks {
+                    if block_has_heading(b, target_slug) { return true }
+                }
+            }
+            false
+        }
+        .Footnote { blocks, .. } => {
+            for b in blocks {
+                if block_has_heading(b, target_slug) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn heading_place(doc: Document, slug: str) -> Option<Place> {
+    if slug.is_empty() { return .None }
+    let want = ascii_lower_str(slug)
+    for bi in 0u64..doc.blocks.len() {
+        match doc.blocks[bi] {
+            .Heading { slug: hs, .. } => {
+                if ascii_lower_str(hs) == want {
+                    return .Some(Place { block: bi, child: .None })
+                }
+            }
+            .Quote { blocks, .. } => {
+                for qi in 0u64..blocks.len() {
+                    if block_has_heading(blocks[qi], want) {
+                        return .Some(Place { block: bi, child: .Some(qi) })
+                    }
+                }
+            }
+            .List { items, .. } => {
+                for li in 0u64..items.len() {
+                    for b in items[li].blocks {
+                        if block_has_heading(b, want) {
+                            return .Some(Place { block: bi, child: .Some(li) })
+                        }
+                    }
+                }
+            }
+            .Footnote { blocks, .. } => {
+                for b in blocks {
+                    if block_has_heading(b, want) {
+                        return .Some(Place { block: bi, child: .None })
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn block_has_footnote(blk: Block, want: str) -> bool {
+    match blk {
+        .Footnote { label, .. } => ascii_lower_str(label) == want,
+        .Quote { blocks, .. } => {
+            for b in blocks { if block_has_footnote(b, want) { return true } }
+            false
+        }
+        .List { items, .. } => {
+            for it in items {
+                for b in it.blocks { if block_has_footnote(b, want) { return true } }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn footnote_place(doc: Document, label: str) -> Option<Place> {
+    if label.is_empty() { return .None }
+    let want = ascii_lower_str(label)
+    for bi in 0u64..doc.blocks.len() {
+        match doc.blocks[bi] {
+            .Footnote { label: fl, .. } => {
+                if ascii_lower_str(fl) == want {
+                    return .Some(Place { block: bi, child: .None })
+                }
+            }
+            .Quote { blocks, .. } => {
+                for qi in 0u64..blocks.len() {
+                    if block_has_footnote(blocks[qi], want) {
+                        return .Some(Place { block: bi, child: .Some(qi) })
+                    }
+                }
+            }
+            .List { items, .. } => {
+                for li in 0u64..items.len() {
+                    for b in items[li].blocks {
+                        if block_has_footnote(b, want) {
+                            return .Some(Place { block: bi, child: .Some(li) })
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    .None
+}

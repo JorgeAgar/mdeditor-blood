@@ -1,0 +1,2586 @@
+namespace mdcore
+
+/// Unified vector drawing command for all Mermaid diagram types.
+pub enum DiagramCmd {
+    FillRect { x: f64, y: f64, w: f64, h: f64, r: f64, rgba: u32 }
+    StrokeRect { x: f64, y: f64, w: f64, h: f64, r: f64, lw: f64, rgba: u32 }
+    Line { x0: f64, y0: f64, x1: f64, y1: f64, lw: f64, rgba: u32, dash: f64 }
+    QuadBezier { x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64, lw: f64, rgba: u32, dash: f64 }
+    Arc { cx: f64, cy: f64, rad: f64, a0: f64, a1: f64, lw: f64, rgba: u32 }
+    FillTri { x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, rgba: u32 }
+    FillCircle { cx: f64, cy: f64, rx: f64, ry: f64, rgba: u32 }
+    StrokeCircle { cx: f64, cy: f64, rx: f64, ry: f64, lw: f64, rgba: u32, dash: f64 }
+    FillWedge { cx: f64, cy: f64, rad: f64, a0: f64, a1: f64, rgba: u32 }
+    /// align: 0 = left, 1 = center, 2 = right
+    Text { x: f64, y: f64, w: f64, text: str, size: f64, mono: bool, bold: bool, align: u8, rgba: u32 }
+}
+
+pub struct MermaidRender {
+    pub width: f64
+    pub height: f64
+    pub cmds: Vec<DiagramCmd>
+}
+
+@derive(Copy)
+priv struct DiagramPalette {
+    bg: u32
+    surface: u32
+    surface_alt: u32
+    header: u32
+    fg: u32
+    muted: u32
+    border: u32
+    line: u32
+    accent: u32
+    note_bg: u32
+    note_border: u32
+    palette: [u32; 8]
+}
+
+priv fn diagram_palette(dark: bool) -> DiagramPalette {
+    if dark {
+        DiagramPalette {
+            bg: 0x282c34ffu32,
+            surface: 0x313640ffu32,
+            surface_alt: 0x2c313affu32,
+            header: 0x3b4252ffu32,
+            fg: 0xabb2bfffu32,
+            muted: 0x7f848effu32,
+            border: 0x5c6370ffu32,
+            line: 0x8a93a2ffu32,
+            accent: 0x61afefffu32,
+            note_bg: 0x3e3b2cffu32,
+            note_border: 0xe5c07bffu32,
+            palette: [
+                0x61afefffu32, 0x98c379ffu32, 0xe5c07bffu32, 0xc678ddffu32,
+                0xe06c75ffu32, 0x56b6c2ffu32, 0xd19a66ffu32, 0xbe5046ffu32,
+            ],
+        }
+    } else {
+        DiagramPalette {
+            bg: 0xfafafaffu32,
+            surface: 0xf0f1f4ffu32,
+            surface_alt: 0xf5f6f8ffu32,
+            header: 0xe4e7edffu32,
+            fg: 0x383a42ffu32,
+            muted: 0x696c77ffu32,
+            border: 0xb4b8c2ffu32,
+            line: 0x5c6170ffu32,
+            accent: 0x4078f2ffu32,
+            note_bg: 0xfff8dcffu32,
+            note_border: 0xc18401ffu32,
+            palette: [
+                0x4078f2ffu32, 0x50a14fffu32, 0xc18401ffu32, 0xa626a4ffu32,
+                0xe45649ffu32, 0x0184bcffu32, 0x986801ffu32, 0xca1243ffu32,
+            ],
+        }
+    }
+}
+
+priv fn with_alpha(rgba: u32, a: u32) -> u32 {
+    (rgba & 0xffffff00u32) | (a & 0xffu32)
+}
+
+priv fn rgba_to_color(rgba: u32) -> color.Rgba {
+    let r = ((rgba >> 24u32) & 0xffu32).to_f32() / 255.0f32
+    let g = ((rgba >> 16u32) & 0xffu32).to_f32() / 255.0f32
+    let b = ((rgba >> 8u32) & 0xffu32).to_f32() / 255.0f32
+    let a = (rgba & 0xffu32).to_f32() / 255.0f32
+    color.Rgba { r, g, b, a }
+}
+
+priv fn styled_mermaid_style(dark: bool) -> mermaid.Style {
+    let p = diagram_palette(dark)
+    let base = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
+    mermaid.Style {
+        text: rgba_to_color(p.fg),
+        muted: rgba_to_color(p.muted),
+        surface: rgba_to_color(p.surface),
+        surface_border: rgba_to_color(p.border),
+        node_fill: rgba_to_color(p.surface),
+        node_border: rgba_to_color(p.accent),
+        line: rgba_to_color(p.line),
+        cluster_fill: rgba_to_color(p.surface_alt),
+        cluster_border: rgba_to_color(p.border),
+        label_bg: rgba_to_color(p.bg),
+        ..base
+    }
+}
+
+priv fn pack_color_rgba(c: color.Rgba) -> u32 {
+    let r = std.num.clamp((c.r * 255.0f32).to_i64(), 0i64, 255i64).to_u32()
+    let g = std.num.clamp((c.g * 255.0f32).to_i64(), 0i64, 255i64).to_u32()
+    let b = std.num.clamp((c.b * 255.0f32).to_i64(), 0i64, 255i64).to_u32()
+    let a = std.num.clamp((c.a * 255.0f32).to_i64(), 0i64, 255i64).to_u32()
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+priv fn est_text_w(s: str, font_size: f64) -> f64 {
+    let max_line: u64 = 0u64
+    let cur: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let d = std.text.decode_char(s, pos)
+        if d.len == 0u64 { break }
+        if d.c == '\n' {
+            if cur > max_line { max_line = cur }
+            cur = 0u64
+        } else if d.len >= 3u64 {
+            cur = cur + 2u64
+        } else {
+            cur = cur + 1u64
+        }
+        pos = pos + d.len
+    }
+    if cur > max_line { max_line = cur }
+    max_line.to_f64() * font_size * 0.58 + 6.0
+}
+
+priv fn clean_label(s: str) -> str {
+    let t = s.trim()
+    // Strip surrounding quotes if present
+    if t.len() >= 2u64 {
+        let b: [u8] = t
+        if (b[0u64] == '"' && b[t.len() - 1u64] == '"') || (b[0u64] == '\'' && b[t.len() - 1u64] == '\'') {
+            t = t[1u64..t.len() - 1u64].clone()
+        }
+    }
+    // Replace <br>, <br/>, <br /> with spaces
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let b: [u8] = t
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '<' && i + 3u64 < b.len() {
+            let rem = ascii_lower_str(t[i..if i + 6u64 <= b.len() { i + 6u64 } else { b.len() }].clone())
+            if rem.starts_with("<br/>") { out.push_byte(' '); i = i + 5u64; continue }
+            if rem.starts_with("<br />") { out.push_byte(' '); i = i + 6u64; continue }
+            if rem.starts_with("<br>") { out.push_byte(' '); i = i + 4u64; continue }
+        }
+        out.push_byte(b[i])
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? t
+}
+
+priv fn push_arrow_head(mut cmds: Vec<DiagramCmd>, x0: f64, y0: f64, x1: f64, y1: f64, sz: f64, rgba: u32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 0.001 { return }
+    let ux = dx / len
+    let uy = dy / len
+    let px = -uy
+    let py = ux
+    let bx = x1 - ux * sz
+    let by = y1 - uy * sz
+    cmds.push(.FillTri {
+        x0: x1, y0: y1,
+        x1: bx + px * (sz * 0.45), y1: by + py * (sz * 0.45),
+        x2: bx - px * (sz * 0.45), y2: by - py * (sz * 0.45),
+        rgba,
+    })
+}
+
+priv fn push_open_arrow(mut cmds: Vec<DiagramCmd>, x0: f64, y0: f64, x1: f64, y1: f64, sz: f64, lw: f64, rgba: u32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 0.001 { return }
+    let ux = dx / len
+    let uy = dy / len
+    let px = -uy
+    let py = ux
+    let bx = x1 - ux * sz
+    let by = y1 - uy * sz
+    cmds.push(.Line { x0: bx + px * (sz * 0.45), y0: by + py * (sz * 0.45), x1, y1, lw, rgba, dash: 0.0 })
+    cmds.push(.Line { x0: bx - px * (sz * 0.45), y0: by - py * (sz * 0.45), x1, y1, lw, rgba, dash: 0.0 })
+}
+
+priv fn push_hollow_tri_head(mut cmds: Vec<DiagramCmd>, x0: f64, y0: f64, x1: f64, y1: f64, sz: f64, fill_rgba: u32, stroke_rgba: u32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 0.001 { return }
+    let ux = dx / len
+    let uy = dy / len
+    let px = -uy
+    let py = ux
+    let bx = x1 - ux * sz
+    let by = y1 - uy * sz
+    let lx = bx + px * (sz * 0.5)
+    let ly = by + py * (sz * 0.5)
+    let rx = bx - px * (sz * 0.5)
+    let ry = by - py * (sz * 0.5)
+    cmds.push(.FillTri { x0: x1, y0: y1, x1: lx, y1: ly, x2: rx, y2: ry, rgba: fill_rgba })
+    cmds.push(.Line { x0: x1, y0: y1, x1: lx, y1: ly, lw: 1.5, rgba: stroke_rgba, dash: 0.0 })
+    cmds.push(.Line { x0: x1, y0: y1, x1: rx, y1: ry, lw: 1.5, rgba: stroke_rgba, dash: 0.0 })
+    cmds.push(.Line { x0: lx, y0: ly, x1: rx, y1: ry, lw: 1.5, rgba: stroke_rgba, dash: 0.0 })
+}
+
+priv fn push_diamond_head(mut cmds: Vec<DiagramCmd>, x0: f64, y0: f64, x1: f64, y1: f64, sz: f64, filled: bool, bg_rgba: u32, stroke_rgba: u32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 0.001 { return }
+    let ux = dx / len
+    let uy = dy / len
+    let px = -uy
+    let py = ux
+    let mx = x1 - ux * (sz * 0.5)
+    let my = y1 - uy * (sz * 0.5)
+    let tx = x1 - ux * sz
+    let ty = y1 - uy * sz
+    let lx = mx + px * (sz * 0.38)
+    let ly = my + py * (sz * 0.38)
+    let rx = mx - px * (sz * 0.38)
+    let ry = my - py * (sz * 0.38)
+    let col = if filled { stroke_rgba } else { bg_rgba }
+    cmds.push(.FillTri { x0: x1, y0: y1, x1: lx, y1: ly, x2: rx, y2: ry, rgba: col })
+    cmds.push(.FillTri { x0: tx, y0: ty, x1: lx, y1: ly, x2: rx, y2: ry, rgba: col })
+    cmds.push(.Line { x0: x1, y0: y1, x1: lx, y1: ly, lw: 1.4, rgba: stroke_rgba, dash: 0.0 })
+    cmds.push(.Line { x0: lx, y0: ly, x1: tx, y1: ty, lw: 1.4, rgba: stroke_rgba, dash: 0.0 })
+    cmds.push(.Line { x0: tx, y0: ty, x1: rx, y1: ry, lw: 1.4, rgba: stroke_rgba, dash: 0.0 })
+    cmds.push(.Line { x0: rx, y0: ry, x1: x1, y1: y1, lw: 1.4, rgba: stroke_rgba, dash: 0.0 })
+}
+
+priv fn strip_mermaid_comments_and_directives(src: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let in_init = false
+    for raw in src.lines() {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        if in_init {
+            if t.contains("}%%") { in_init = false }
+            continue
+        }
+        if t.starts_with("%%{") {
+            if !t.contains("}%%") { in_init = true }
+            continue
+        }
+        if t.starts_with("%%") { continue }
+        out.push(t.clone())
+    }
+    out
+}
+
+priv fn parse_f64_simple(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let b: [u8] = t
+    let i: u64 = 0u64
+    let neg = false
+    if b[0u64] == '-' { neg = true; i = 1u64 }
+    else if b[0u64] == '+' { i = 1u64 }
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_div: f64 = 1.0
+    let seen_dot = false
+    let digits: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            digits = digits + 1u64
+            let d = (c - '0').to_f64()
+            if seen_dot {
+                frac_div = frac_div * 10.0
+                frac_part = frac_part + d / frac_div
+            } else {
+                int_part = int_part * 10.0 + d
+            }
+        } else if c == '.' && !seen_dot {
+            seen_dot = true
+        } else {
+            break
+        }
+        i = i + 1u64
+    }
+    if digits == 0u64 { return .None }
+    let v = int_part + frac_part
+    .Some(if neg { -v } else { v })
+}
+
+priv fn parse_i64_prefix(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let b: [u8] = t
+    let i: u64 = 0u64
+    let neg = false
+    if b[0u64] == '-' { neg = true; i = 1u64 }
+    let val: i64 = 0i64
+    let digits: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            val = val * 10i64 + (c - '0').to_i64()
+            digits = digits + 1u64
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 { return .None }
+    .Some(if neg { -val } else { val })
+}
+
+priv fn map_get_u64(m: Map<str, u64>, k: str) -> Option<u64> {
+    try { .Some(m.get(k)?) } catch { _ => .None }
+}
+
+priv fn map_get_f64(m: Map<str, f64>, k: str) -> Option<f64> {
+    try { .Some(m.get(k)?) } catch { _ => .None }
+}
+
+priv fn find_substr(s: str, pat: str) -> u64 {
+    let sb: [u8] = s
+    let pb: [u8] = pat
+    std.bytes.find(sb, 0u64, sb.len(), pb)
+}
+
+priv fn find_substr_from(s: str, from: u64, pat: str) -> u64 {
+    let sb: [u8] = s
+    let pb: [u8] = pat
+    std.bytes.find(sb, from, sb.len(), pb)
+}
+
+priv fn split_outside_quotes(line: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let b: [u8] = line
+    let in_q = false
+    let start: u64 = 0u64
+    for i in 0u64..b.len() {
+        if b[i] == '"' { in_q = !in_q }
+        else if !in_q && b[i] == sep {
+            let piece = line[start..i].trim()
+            if !piece.is_empty() { out.push(move piece) }
+            start = i + 1u64
+        }
+    }
+    if start <= b.len() {
+        let last = line[start..b.len()].trim()
+        if !last.is_empty() { out.push(move last) }
+    }
+    out
+}
+
+// ============================================================================
+// 1. Flowchart / Graph (Preprocess + Blood's built-in Sugiyama `mermaid` + fallback)
+// ============================================================================
+
+priv fn preprocess_flowchart(src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 32u64)
+    let lines = strip_mermaid_comments_and_directives(src)
+    for raw_line in lines {
+        // Expand semicolon-separated statements (`graph LR; A-->B; B-->C`) outside quotes
+        let stmts = split_outside_quotes(raw_line, ';')
+        for stmt in stmts {
+            let low = ascii_lower_str(stmt)
+            // Skip styling/interaction directives unsupported by basic parser
+            if low.starts_with("style ") || low.starts_with("classdef ") || low.starts_with("class ")
+                || low.starts_with("linkstyle ") || low.starts_with("click ") {
+                continue
+            }
+            out.push_str(stmt)
+            out.push_byte('\n')
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? src.clone()
+}
+
+priv fn scene_to_render(sc: mermaid.Scene) -> MermaidRender {
+    let cmds: Vec<DiagramCmd> = Vec.with_capacity<DiagramCmd>(sc.fills.len() + sc.strokes.len() + sc.labels.len())
+    for fill in sc.fills {
+        match fill {
+            .Rect { x, y, w, h, radius, color: col, .. } => {
+                cmds.push(.FillRect {
+                    x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64(),
+                    r: radius.to_f64(), rgba: pack_color_rgba(col),
+                })
+            }
+            .Tris { from, len, color: col, .. } => {
+                let rgba = pack_color_rgba(col)
+                let start = from.to_u64()
+                let end = start + len.to_u64()
+                for ti in start..end {
+                    if ti < sc.tris.len() {
+                        let tr = sc.tris[ti]
+                        cmds.push(.FillTri {
+                            x0: tr.a.x.to_f64(), y0: tr.a.y.to_f64(),
+                            x1: tr.b.x.to_f64(), y1: tr.b.y.to_f64(),
+                            x2: tr.c.x.to_f64(), y2: tr.c.y.to_f64(),
+                            rgba,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    for st in sc.strokes {
+        let rgba = pack_color_rgba(st.color)
+        let lw = st.width.to_f64()
+        let dash = st.dash_period.to_f64()
+        match st.kind {
+            .Line => cmds.push(.Line {
+                x0: st.p0.x.to_f64(), y0: st.p0.y.to_f64(),
+                x1: st.p1.x.to_f64(), y1: st.p1.y.to_f64(),
+                lw, rgba, dash,
+            }),
+            .QuadBezier => cmds.push(.QuadBezier {
+                x0: st.p0.x.to_f64(), y0: st.p0.y.to_f64(),
+                cx: st.ctrl.x.to_f64(), cy: st.ctrl.y.to_f64(),
+                x1: st.p1.x.to_f64(), y1: st.p1.y.to_f64(),
+                lw, rgba, dash,
+            }),
+            .Arc => cmds.push(.Arc {
+                cx: st.p0.x.to_f64(), cy: st.p0.y.to_f64(),
+                rad: st.p1.x.to_f64(), a0: st.ctrl.x.to_f64(), a1: st.ctrl.y.to_f64(),
+                lw, rgba,
+            }),
+        }
+    }
+    for lb in sc.labels {
+        let align: u8 = match lb.align { .Left => 0u8, .Center => 1u8, .Right => 2u8 }
+        cmds.push(.Text {
+            x: lb.x.to_f64(), y: lb.y.to_f64(), w: lb.w.to_f64() + 4.0,
+            text: lb.text.clone(), size: lb.font.size_pt.to_f64(),
+            mono: lb.font.mono, bold: false, align, rgba: pack_color_rgba(lb.color),
+        })
+    }
+    MermaidRender { width: sc.width.to_f64(), height: sc.height.to_f64(), cmds }
+}
+
+priv struct FcNode {
+    id: str
+    label: str
+    shape: u8 // 0=rect, 1=round, 2=diamond, 3=circle
+    layer: u64
+    order: u64
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+priv struct FcEdge {
+    from: u64
+    to: u64
+    label: str
+    dashed: bool
+}
+
+priv fn parse_fc_node_spec(raw: str) -> (str, str, u8) {
+    let t = raw.trim()
+    let b: [u8] = t
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '[' || c == '(' || c == '{' { break }
+        i = i + 1u64
+    }
+    if i == 0u64 || i >= b.len() {
+        let id = t.clone()
+        return (id.clone(), clean_label(id), 0u8)
+    }
+    let id = t[0u64..i].trim()
+    let rest = t[i..b.len()].trim()
+    let shape: u8 = 0u8
+    let inner = rest.clone()
+    if rest.starts_with("((") && rest.ends_with("))") && rest.len() > 4u64 {
+        shape = 3u8; inner = rest[2u64..rest.len() - 2u64].clone()
+    } else if rest.starts_with("([") && rest.ends_with("])") && rest.len() > 4u64 {
+        shape = 1u8; inner = rest[2u64..rest.len() - 2u64].clone()
+    } else if rest.starts_with("[[") && rest.ends_with("]]") && rest.len() > 4u64 {
+        shape = 0u8; inner = rest[2u64..rest.len() - 2u64].clone()
+    } else if rest.starts_with("{{") && rest.ends_with("}}") && rest.len() > 4u64 {
+        shape = 2u8; inner = rest[2u64..rest.len() - 2u64].clone()
+    } else if rest.starts_with("[") && rest.ends_with("]") && rest.len() > 2u64 {
+        shape = 0u8; inner = rest[1u64..rest.len() - 1u64].clone()
+    } else if rest.starts_with("(") && rest.ends_with(")") && rest.len() > 2u64 {
+        shape = 1u8; inner = rest[1u64..rest.len() - 1u64].clone()
+    } else if rest.starts_with("{") && rest.ends_with("}") && rest.len() > 2u64 {
+        shape = 2u8; inner = rest[1u64..rest.len() - 1u64].clone()
+    }
+    (id, clean_label(inner), shape)
+}
+
+priv fn fc_upsert_node(mut nodes: Vec<FcNode>, mut id_map: Map<str, u64>, raw: str) -> u64 {
+    let (id, label, shape) = parse_fc_node_spec(raw)
+    if map_get_u64(id_map, id) is .Some(idx) {
+        if label != id && nodes[idx].label == id {
+            nodes[idx].label = label
+            nodes[idx].shape = shape
+        }
+        return idx
+    }
+    let idx = nodes.len()
+    id_map.insert(id.clone(), idx)
+    nodes.push(FcNode { id, label, shape, layer: 0u64, order: 0u64, x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    idx
+}
+
+priv fn render_flowchart_fallback(src: str, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let lines = strip_mermaid_comments_and_directives(src)
+    if lines.is_empty() { return .None }
+    let first_low = ascii_lower_str(lines[0u64])
+    let horizontal = first_low.contains(" lr") || first_low.contains(" rl")
+
+    let nodes: Vec<FcNode> = Vec.new<FcNode>()
+    let id_map: Map<str, u64> = Map.new<str, u64>()
+    let edges: Vec<FcEdge> = Vec.new<FcEdge>()
+
+    let all_stmts: Vec<str> = Vec.new<str>()
+    for li in 0u64..lines.len() {
+        let stmts = split_outside_quotes(lines[li], ';')
+        for si in 0u64..stmts.len() {
+            if li == 0u64 && si == 0u64 { continue }
+            all_stmts.push(stmts[si].clone())
+        }
+    }
+
+    for stmt in all_stmts {
+        let low = ascii_lower_str(stmt)
+        if low.starts_with("subgraph") || low == "end" || low.starts_with("direction")
+            || low.starts_with("style ") || low.starts_with("classdef ") || low.starts_with("class ")
+            || low.starts_with("linkstyle ") || low.starts_with("click ") {
+            continue
+        }
+        // Find arrow token: `-->`, `-.->`, `==>`, `---`, `-.`
+        let arrows: [str; 6] = ["-.->", "==>", "-->", "---", "-.-", "->"]
+        let found_pos: u64 = stmt.len()
+        let found_len: u64 = 0u64
+        let is_dashed = false
+        for ar in arrows {
+            let pos = find_substr(stmt, ar)
+            if pos < found_pos {
+                found_pos = pos
+                found_len = ar.len()
+                is_dashed = ar == "-.->" || ar == "-.-"
+            }
+        }
+        if found_pos < stmt.len() {
+            let lhs = stmt[0u64..found_pos].trim()
+            let rhs_raw = stmt[found_pos + found_len..stmt.len()].trim()
+            let elabel = ""
+            let rhs = rhs_raw.clone()
+            if rhs_raw.starts_with("|") {
+                let end_pipe = find_substr_from(rhs_raw, 1u64, "|")
+                if end_pipe < rhs_raw.len() {
+                    elabel = clean_label(rhs_raw[1u64..end_pipe].clone())
+                    rhs = rhs_raw[end_pipe + 1u64..rhs_raw.len()].trim()
+                }
+            }
+            if !lhs.is_empty() && !rhs.is_empty() {
+                let u = fc_upsert_node(mut nodes, mut id_map, lhs)
+                let v = fc_upsert_node(mut nodes, mut id_map, rhs)
+                edges.push(FcEdge { from: u, to: v, label: elabel, dashed: is_dashed })
+            }
+        } else if !stmt.is_empty() {
+            let _ = fc_upsert_node(mut nodes, mut id_map, stmt)
+        }
+    }
+
+    if nodes.is_empty() { return .None }
+
+    // Assign layers via longest-path relaxation (cycle-safe)
+    let n = nodes.len()
+    for _ in 0u64..n {
+        for e in edges {
+            if e.from != e.to && nodes[e.to].layer <= nodes[e.from].layer && nodes[e.from].layer + 1u64 < n {
+                nodes[e.to].layer = nodes[e.from].layer + 1u64
+            }
+        }
+    }
+    let max_layer: u64 = 0u64
+    for nd in nodes { if nd.layer > max_layer { max_layer = nd.layer } }
+    let layer_counts: Vec<u64> = Vec.new<u64>()
+    for _ in 0u64..(max_layer + 1u64) { layer_counts.push(0u64) }
+    for i in 0u64..n {
+        let ly = nodes[i].layer
+        nodes[i].order = layer_counts[ly]
+        layer_counts[ly] = layer_counts[ly] + 1u64
+        let tw = est_text_w(nodes[i].label, 13.0)
+        nodes[i].w = if tw + 28.0 > 84.0 { tw + 28.0 } else { 84.0 }
+        nodes[i].h = if nodes[i].shape == 2u8 { 50.0 } else { 38.0 }
+    }
+
+    let pad = 24.0
+    let gap_main = 64.0
+    let gap_cross = 28.0
+    let total_w = pad * 2.0
+    let total_h = pad * 2.0
+
+    if horizontal {
+        let cur_x = pad
+        for ly in 0u64..(max_layer + 1u64) {
+            let col_w = 84.0
+            let cur_y = pad
+            for i in 0u64..n {
+                if nodes[i].layer == ly {
+                    if nodes[i].w > col_w { col_w = nodes[i].w }
+                    nodes[i].x = cur_x
+                    nodes[i].y = cur_y
+                    cur_y = cur_y + nodes[i].h + gap_cross
+                }
+            }
+            if cur_y - gap_cross + pad > total_h { total_h = cur_y - gap_cross + pad }
+            cur_x = cur_x + col_w + gap_main
+        }
+        total_w = cur_x - gap_main + pad
+    } else {
+        let cur_y = pad
+        for ly in 0u64..(max_layer + 1u64) {
+            let row_h = 38.0
+            let cur_x = pad
+            for i in 0u64..n {
+                if nodes[i].layer == ly {
+                    if nodes[i].h > row_h { row_h = nodes[i].h }
+                    nodes[i].x = cur_x
+                    nodes[i].y = cur_y
+                    cur_x = cur_x + nodes[i].w + gap_cross
+                }
+            }
+            if cur_x - gap_cross + pad > total_w { total_w = cur_x - gap_cross + pad }
+            cur_y = cur_y + row_h + gap_main
+        }
+        total_h = cur_y - gap_main + pad
+    }
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    // Draw edges first
+    for e in edges {
+        let a = nodes[e.from]
+        let b = nodes[e.to]
+        let (x0, y0, x1, y1) = if horizontal {
+            if b.x >= a.x {
+                (a.x + a.w, a.y + a.h * 0.5, b.x, b.y + b.h * 0.5)
+            } else {
+                (a.x + a.w * 0.5, a.y + a.h, b.x + b.w * 0.5, b.y + b.h)
+            }
+        } else {
+            if b.y >= a.y {
+                (a.x + a.w * 0.5, a.y + a.h, b.x + b.w * 0.5, b.y)
+            } else {
+                (a.x + a.w, a.y + a.h * 0.5, b.x + b.w, b.y + b.h * 0.5)
+            }
+        }
+        let dash = if e.dashed { 5.0 } else { 0.0 }
+        let is_back = if horizontal { b.x < a.x } else { b.y < a.y }
+        if is_back {
+            let cx = if horizontal { (x0 + x1) * 0.5 } else { (if x0 > x1 { x0 } else { x1 }) + 34.0 }
+            let cy = if horizontal { (if y0 > y1 { y0 } else { y1 }) + 34.0 } else { (y0 + y1) * 0.5 }
+            cmds.push(.QuadBezier { x0, y0, cx, cy, x1, y1, lw: 1.5, rgba: p.line, dash })
+            push_arrow_head(mut cmds, cx, cy, x1, y1, 8.0, p.line)
+        } else {
+            cmds.push(.Line { x0, y0, x1, y1, lw: 1.5, rgba: p.line, dash })
+            push_arrow_head(mut cmds, x0, y0, x1, y1, 8.0, p.line)
+        }
+        if !e.label.is_empty() {
+            let lw_lbl = est_text_w(e.label, 11.5) + 8.0
+            let mx = (x0 + x1) * 0.5
+            let my = (y0 + y1) * 0.5
+            cmds.push(.FillRect { x: mx - lw_lbl * 0.5, y: my - 10.0, w: lw_lbl, h: 20.0, r: 4.0, rgba: p.bg })
+            cmds.push(.Text { x: mx - lw_lbl * 0.5, y: my - 8.0, w: lw_lbl, text: e.label.clone(), size: 11.5, mono: false, bold: false, align: 1u8, rgba: p.muted })
+        }
+    }
+    // Draw nodes
+    for nd in nodes {
+        let rad = if nd.shape == 1u8 { nd.h * 0.5 } else if nd.shape == 3u8 { nd.h * 0.5 } else { 6.0 }
+        if nd.shape == 2u8 {
+            let cx = nd.x + nd.w * 0.5
+            let cy = nd.y + nd.h * 0.5
+            cmds.push(.FillTri { x0: cx, y0: nd.y, x1: nd.x + nd.w, y1: cy, x2: nd.x, y2: cy, rgba: p.surface })
+            cmds.push(.FillTri { x0: cx, y0: nd.y + nd.h, x1: nd.x + nd.w, y1: cy, x2: nd.x, y2: cy, rgba: p.surface })
+            cmds.push(.Line { x0: cx, y0: nd.y, x1: nd.x + nd.w, y1: cy, lw: 1.5, rgba: p.accent, dash: 0.0 })
+            cmds.push(.Line { x0: nd.x + nd.w, y0: cy, x1: cx, y1: nd.y + nd.h, lw: 1.5, rgba: p.accent, dash: 0.0 })
+            cmds.push(.Line { x0: cx, y0: nd.y + nd.h, x1: nd.x, y1: cy, lw: 1.5, rgba: p.accent, dash: 0.0 })
+            cmds.push(.Line { x0: nd.x, y0: cy, x1: cx, y1: nd.y, lw: 1.5, rgba: p.accent, dash: 0.0 })
+        } else if nd.shape == 3u8 {
+            cmds.push(.FillCircle { cx: nd.x + nd.w * 0.5, cy: nd.y + nd.h * 0.5, rx: nd.w * 0.5, ry: nd.h * 0.5, rgba: p.surface })
+            cmds.push(.StrokeCircle { cx: nd.x + nd.w * 0.5, cy: nd.y + nd.h * 0.5, rx: nd.w * 0.5, ry: nd.h * 0.5, lw: 1.5, rgba: p.accent, dash: 0.0 })
+        } else {
+            cmds.push(.FillRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r: rad, rgba: p.surface })
+            cmds.push(.StrokeRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r: rad, lw: 1.5, rgba: p.accent })
+        }
+        cmds.push(.Text {
+            x: nd.x + 6.0, y: nd.y + (nd.h - 17.0) * 0.5, w: nd.w - 12.0,
+            text: nd.label.clone(), size: 13.0, mono: false, bold: false, align: 1u8, rgba: p.fg,
+        })
+    }
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// 2. Sequence Diagram (`sequenceDiagram`)
+// ============================================================================
+
+priv struct SeqPart {
+    id: str
+    label: str
+    is_actor: bool
+    cx: f64
+    w: f64
+}
+
+priv enum SeqItem {
+    Msg { from: u64, to: u64, label: str, dashed: bool, open: bool, cross: bool }
+    Note { p0: u64, p1: u64, side: u8, text: str } // side: 0=over, 1=left, 2=right
+    BlockStart { kind: str, label: str }
+    BlockElse { label: str }
+    BlockEnd
+}
+
+priv fn seq_get_part(mut parts: Vec<SeqPart>, mut idx_map: Map<str, u64>, id: str, label: str, is_actor: bool) -> u64 {
+    let key = id.trim()
+    if map_get_u64(idx_map, key) is .Some(i) {
+        if !label.is_empty() && parts[i].label == parts[i].id {
+            parts[i].label = label.clone()
+        }
+        return i
+    }
+    let i = parts.len()
+    let lbl = if label.is_empty() { key.clone() } else { label.clone() }
+    idx_map.insert(key.clone(), i)
+    parts.push(SeqPart { id: key, label: lbl, is_actor, cx: 0.0, w: 0.0 })
+    i
+}
+
+priv fn render_sequence_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let parts: Vec<SeqPart> = Vec.new<SeqPart>()
+    let idx_map: Map<str, u64> = Map.new<str, u64>()
+    let items: Vec<SeqItem> = Vec.new<SeqItem>()
+
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        let low = ascii_lower_str(line)
+        if low.starts_with("participant ") || low.starts_with("actor ") {
+            let is_act = low.starts_with("actor ")
+            let rest = line[if is_act { 6u64 } else { 12u64 }..line.len()].trim()
+            let as_pos = find_substr(ascii_lower_str(rest), " as ")
+            if as_pos < rest.len() {
+                let id = rest[0u64..as_pos].trim()
+                let lbl = clean_label(rest[as_pos + 4u64..rest.len()].trim())
+                let _ = seq_get_part(mut parts, mut idx_map, id, lbl, is_act)
+            } else if !rest.is_empty() {
+                let _ = seq_get_part(mut parts, mut idx_map, rest, clean_label(rest), is_act)
+            }
+            continue
+        }
+        if low.starts_with("note ") {
+            let colon = find_substr(line, ":")
+            let text = if colon < line.len() { clean_label(line[colon + 1u64..line.len()].trim()) } else { "" }
+            let hdr = if colon < line.len() { line[5u64..colon].trim() } else { line[5u64..line.len()].trim() }
+            let hlow = ascii_lower_str(hdr)
+            let side: u8 = 0u8
+            let targets = hdr.clone()
+            if hlow.starts_with("over ") { side = 0u8; targets = hdr[5u64..hdr.len()].trim() }
+            else if hlow.starts_with("left of ") { side = 1u8; targets = hdr[8u64..hdr.len()].trim() }
+            else if hlow.starts_with("right of ") { side = 2u8; targets = hdr[9u64..hdr.len()].trim() }
+            let tp = split_outside_quotes(targets, ',')
+            if !tp.is_empty() {
+                let p0 = seq_get_part(mut parts, mut idx_map, tp[0u64], "", false)
+                let p1 = if tp.len() > 1u64 { seq_get_part(mut parts, mut idx_map, tp[1u64], "", false) } else { p0 }
+                items.push(.Note { p0, p1, side, text })
+            }
+            continue
+        }
+        if low.starts_with("loop ") || low == "loop" || low.starts_with("alt ") || low.starts_with("opt ")
+            || low.starts_with("par ") || low.starts_with("critical ") || low.starts_with("rect ") {
+            let sp = find_substr(line, " ")
+            let kind = if sp < line.len() { line[0u64..sp].clone() } else { line.clone() }
+            let lbl = if sp < line.len() { clean_label(line[sp + 1u64..line.len()].trim()) } else { "" }
+            items.push(.BlockStart { kind, label: lbl })
+            continue
+        }
+        if low.starts_with("else") || low.starts_with("and ") || low.starts_with("option ") {
+            let sp = find_substr(line, " ")
+            let lbl = if sp < line.len() { clean_label(line[sp + 1u64..line.len()].trim()) } else { "" }
+            items.push(.BlockElse { label: lbl })
+            continue
+        }
+        if low == "end" {
+            items.push(.BlockEnd)
+            continue
+        }
+        if low.starts_with("activate ") || low.starts_with("deactivate ") || low.starts_with("autonumber") || low.starts_with("title") {
+            continue
+        }
+
+        // Message arrows: `-->>`, `->>`, `--x`, `-x`, `--)`, `-)`, `-->`, `->`
+        let arrows: [str; 8] = ["-->>", "->>", "--x", "-x", "--)", "-)", "-->", "->"]
+        let ap: u64 = line.len()
+        let al: u64 = 0u64
+        let dashed = false
+        let open_ar = false
+        let cross = false
+        for ar in arrows {
+            let pos = find_substr(line, ar)
+            if pos < ap {
+                ap = pos
+                al = ar.len()
+                dashed = ar.starts_with("--")
+                open_ar = ar == "->" || ar == "-->" || ar == "-)" || ar == "--)"
+                cross = ar == "-x" || ar == "--x"
+            }
+        }
+        if ap < line.len() {
+            let lhs = line[0u64..ap].trim()
+            let after = line[ap + al..line.len()].trim()
+            // Strip optional activation `+`/`-` right after arrow
+            if after.starts_with("+") || after.starts_with("-") {
+                after = after[1u64..after.len()].trim()
+            }
+            let colon = find_substr(after, ":")
+            let rhs = if colon < after.len() { after[0u64..colon].trim() } else { after.clone() }
+            let msg = if colon < after.len() { clean_label(after[colon + 1u64..after.len()].trim()) } else { "" }
+            if !lhs.is_empty() && !rhs.is_empty() {
+                let u = seq_get_part(mut parts, mut idx_map, lhs, "", false)
+                let v = seq_get_part(mut parts, mut idx_map, rhs, "", false)
+                items.push(.Msg { from: u, to: v, label: msg, dashed, open: open_ar, cross })
+            }
+        }
+    }
+
+    if parts.is_empty() { return .None }
+
+    let pad_x = 28.0
+    let pad_y = 20.0
+    let box_h = 34.0
+    let col_gap = 64.0
+    let cur_x = pad_x
+    for i in 0u64..parts.len() {
+        let tw = est_text_w(parts[i].label, 13.0) + 28.0
+        parts[i].w = if tw > 100.0 { tw } else { 100.0 }
+        parts[i].cx = cur_x + parts[i].w * 0.5
+        cur_x = cur_x + parts[i].w + col_gap
+    }
+    let total_w = cur_x - col_gap + pad_x
+    if total_w < 260.0 { total_w = 260.0 }
+
+    let top_box_y = pad_y
+    let cur_y = top_box_y + box_h + 24.0
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    let fg_cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+
+    // Track open blocks `(start_y, kind, label)`
+    let block_stack: Vec<(f64, str, str)> = Vec.new< (f64, str, str) >()
+
+    for it in items {
+        match it {
+            .Msg { from, to, label, dashed, open, cross } => {
+                let x0 = parts[from].cx
+                let x1 = parts[to].cx
+                let dash = if dashed { 5.0 } else { 0.0 }
+                if from == to {
+                    let rx = x0 + 44.0
+                    fg_cmds.push(.Line { x0, y0: cur_y, x1: rx, y1: cur_y, lw: 1.5, rgba: p.line, dash })
+                    fg_cmds.push(.Line { x0: rx, y0: cur_y, x1: rx, y1: cur_y + 24.0, lw: 1.5, rgba: p.line, dash })
+                    fg_cmds.push(.Line { x0: rx, y0: cur_y + 24.0, x1: x0, y1: cur_y + 24.0, lw: 1.5, rgba: p.line, dash })
+                    push_arrow_head(mut fg_cmds, rx, cur_y + 24.0, x0, cur_y + 24.0, 8.0, p.line)
+                    if !label.is_empty() {
+                        fg_cmds.push(.Text { x: rx + 6.0, y: cur_y + 2.0, w: est_text_w(label, 12.0) + 12.0, text: label.clone(), size: 12.0, mono: false, bold: false, align: 0u8, rgba: p.fg })
+                    }
+                    cur_y = cur_y + 44.0
+                } else {
+                    let y = cur_y + 14.0
+                    fg_cmds.push(.Line { x0, y0: y, x1, y1: y, lw: 1.5, rgba: p.line, dash })
+                    if cross {
+                        let s = 4.5
+                        fg_cmds.push(.Line { x0: x1 - s, y0: y - s, x1: x1 + s, y1: y + s, lw: 1.8, rgba: p.palette[4u64], dash: 0.0 })
+                        fg_cmds.push(.Line { x0: x1 - s, y0: y + s, x1: x1 + s, y1: y - s, lw: 1.8, rgba: p.palette[4u64], dash: 0.0 })
+                    } else if open {
+                        push_open_arrow(mut fg_cmds, x0, y, x1, y, 8.0, 1.5, p.line)
+                    } else {
+                        push_arrow_head(mut fg_cmds, x0, y, x1, y, 8.0, p.line)
+                    }
+                    if !label.is_empty() {
+                        let lo = if x0 < x1 { x0 } else { x1 }
+                        let span = if x0 < x1 { x1 - x0 } else { x0 - x1 }
+                        fg_cmds.push(.Text { x: lo + 4.0, y: y - 19.0, w: span - 8.0, text: label.clone(), size: 12.0, mono: false, bold: false, align: 1u8, rgba: p.fg })
+                    }
+                    cur_y = cur_y + 38.0
+                }
+            }
+            .Note { p0, p1, side, text } => {
+                let nw = est_text_w(text, 12.0) + 20.0
+                let nh = 28.0
+                let nx = if side == 1u8 {
+                    parts[p0].cx - nw - 12.0
+                } else if side == 2u8 {
+                    parts[p0].cx + 12.0
+                } else {
+                    let lo = if parts[p0].cx < parts[p1].cx { parts[p0].cx } else { parts[p1].cx }
+                    let hi = if parts[p0].cx < parts[p1].cx { parts[p1].cx } else { parts[p0].cx }
+                    let span = (hi - lo) + 40.0
+                    let bw = if span > nw { span } else { nw }
+                    nw = bw
+                    (lo + hi) * 0.5 - bw * 0.5
+                }
+                if nx < 10.0 { nx = 10.0 }
+                if nx + nw + 12.0 > total_w { total_w = nx + nw + 12.0 }
+                fg_cmds.push(.FillRect { x: nx, y: cur_y, w: nw, h: nh, r: 4.0, rgba: p.note_bg })
+                fg_cmds.push(.StrokeRect { x: nx, y: cur_y, w: nw, h: nh, r: 4.0, lw: 1.2, rgba: p.note_border })
+                fg_cmds.push(.Text { x: nx + 6.0, y: cur_y + 5.0, w: nw - 12.0, text: text.clone(), size: 12.0, mono: false, bold: false, align: 1u8, rgba: p.fg })
+                cur_y = cur_y + nh + 16.0
+            }
+            .BlockStart { kind, label } => {
+                block_stack.push((cur_y, kind.clone(), label.clone()))
+                cur_y = cur_y + 28.0
+            }
+            .BlockElse { label } => {
+                let bx = pad_x - 10.0
+                let bw = total_w - (pad_x - 10.0) * 2.0
+                fg_cmds.push(.Line { x0: bx, y0: cur_y, x1: bx + bw, y1: cur_y, lw: 1.2, rgba: p.border, dash: 4.0 })
+                if !label.is_empty() {
+                    fg_cmds.push(.Text { x: bx + 8.0, y: cur_y + 3.0, w: bw - 16.0, text: "[${label}]", size: 11.5, mono: false, bold: true, align: 0u8, rgba: p.muted })
+                }
+                cur_y = cur_y + 22.0
+            }
+            .BlockEnd => {
+                let top_opt: Option<(f64, str, str)> = try { .Some(block_stack.pop()?) } catch { _ => .None }
+                if top_opt is .Some(blk) {
+                    let bx = pad_x - 10.0
+                    let bw = total_w - (pad_x - 10.0) * 2.0
+                    let bh = (cur_y - blk.0) + 6.0
+                    cmds.push(.FillRect { x: bx, y: blk.0, w: bw, h: bh, r: 4.0, rgba: with_alpha(p.accent, 0x10u32) })
+                    cmds.push(.StrokeRect { x: bx, y: blk.0, w: bw, h: bh, r: 4.0, lw: 1.2, rgba: p.border })
+                    let tag_w = est_text_w(blk.1, 11.0) + 16.0
+                    cmds.push(.FillRect { x: bx, y: blk.0, w: tag_w, h: 20.0, r: 3.0, rgba: p.header })
+                    cmds.push(.Text { x: bx + 4.0, y: blk.0 + 3.0, w: tag_w - 8.0, text: blk.1.clone(), size: 11.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+                    if !blk.2.is_empty() {
+                        cmds.push(.Text { x: bx + tag_w + 8.0, y: blk.0 + 3.0, w: bw - tag_w - 16.0, text: "[${blk.2}]", size: 11.5, mono: false, bold: false, align: 0u8, rgba: p.muted })
+                    }
+                    cur_y = cur_y + 18.0
+                }
+            }
+        }
+    }
+
+    let bot_box_y = cur_y + 8.0
+    let total_h = bot_box_y + box_h + pad_y
+
+    // Draw lifelines & participant boxes behind messages
+    let final_cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    for c in cmds { final_cmds.push(c.clone()) }
+    for pt in parts {
+        final_cmds.push(.Line { x0: pt.cx, y0: top_box_y + box_h, x1: pt.cx, y1: bot_box_y, lw: 1.2, rgba: p.border, dash: 5.0 })
+        // Top & bottom boxes
+        let bx = pt.cx - pt.w * 0.5
+        final_cmds.push(.FillRect { x: bx, y: top_box_y, w: pt.w, h: box_h, r: 5.0, rgba: p.surface })
+        final_cmds.push(.StrokeRect { x: bx, y: top_box_y, w: pt.w, h: box_h, r: 5.0, lw: 1.5, rgba: p.accent })
+        final_cmds.push(.Text { x: bx + 4.0, y: top_box_y + 8.0, w: pt.w - 8.0, text: pt.label.clone(), size: 13.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+
+        final_cmds.push(.FillRect { x: bx, y: bot_box_y, w: pt.w, h: box_h, r: 5.0, rgba: p.surface })
+        final_cmds.push(.StrokeRect { x: bx, y: bot_box_y, w: pt.w, h: box_h, r: 5.0, lw: 1.5, rgba: p.accent })
+        final_cmds.push(.Text { x: bx + 4.0, y: bot_box_y + 8.0, w: pt.w - 8.0, text: pt.label.clone(), size: 13.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+    }
+    for c in fg_cmds { final_cmds.push(c.clone()) }
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds: final_cmds })
+}
+
+// ============================================================================
+// 3. Class Diagram (`classDiagram`)
+// ============================================================================
+
+priv struct ClassBox {
+    name: str
+    fields: Vec<str>
+    methods: Vec<str>
+    layer: u64
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+priv struct ClassRel {
+    from: u64
+    to: u64
+    kind: u8 // 0=inherit(<|--), 1=comp(*--), 2=agg(o--), 3=assoc(-->), 4=dep(..>), 5=realize(..|>), 6=plain(--)
+    dashed: bool
+    label: str
+}
+
+priv fn cls_upsert(mut classes: Vec<ClassBox>, mut map: Map<str, u64>, name: str) -> u64 {
+    let k = name.trim()
+    if map_get_u64(map, k) is .Some(i) { return i }
+    let i = classes.len()
+    map.insert(k.clone(), i)
+    classes.push(ClassBox { name: k, fields: Vec.new<str>(), methods: Vec.new<str>(), layer: 0u64, x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    i
+}
+
+priv fn cls_add_member(mut cb: ClassBox, member: str) {
+    let m = member.trim()
+    if m.is_empty() { return }
+    if m.contains("(") { cb.methods.push(m) } else { cb.fields.push(m) }
+}
+
+priv fn render_class_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let classes: Vec<ClassBox> = Vec.new<ClassBox>()
+    let map: Map<str, u64> = Map.new<str, u64>()
+    let rels: Vec<ClassRel> = Vec.new<ClassRel>()
+    let cur_cls: Option<u64> = .None
+
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() { continue }
+        if cur_cls is .Some(ci) {
+            if line == "}" {
+                cur_cls = .None
+            } else {
+                cls_add_member(mut classes[ci], line)
+            }
+            continue
+        }
+        let low = ascii_lower_str(line)
+        if low.starts_with("class ") {
+            let rest = line[6u64..line.len()].trim()
+            let brace = find_substr(rest, "{")
+            if brace < rest.len() {
+                let nm = rest[0u64..brace].trim()
+                let ci = cls_upsert(mut classes, mut map, nm)
+                let after = rest[brace + 1u64..rest.len()].trim()
+                if after.ends_with("}") {
+                    let body = after[0u64..after.len() - 1u64].trim()
+                    if !body.is_empty() { cls_add_member(mut classes[ci], body) }
+                } else {
+                    cur_cls = .Some(ci)
+                }
+            } else if !rest.is_empty() {
+                let _ = cls_upsert(mut classes, mut map, rest)
+            }
+            continue
+        }
+
+        // Check relation operators
+        let ops: [str; 13] = ["<|--", "--|>", "<|..", "..|>", "*--", "--*", "o--", "--o", "-->", "<--", "..>", "<..", "--"]
+        let fpos: u64 = line.len()
+        let fop = ""
+        for oi in 0u64..ops.len() {
+            let pos = find_substr(line, ops[oi])
+            if pos < fpos { fpos = pos; fop = ops[oi].clone() }
+        }
+        if fpos < line.len() {
+            let lhs = line[0u64..fpos].trim()
+            let rhs_all = line[fpos + fop.len()..line.len()].trim()
+            let colon = find_substr(rhs_all, ":")
+            let rhs = if colon < rhs_all.len() { rhs_all[0u64..colon].trim() } else { rhs_all.clone() }
+            let lbl = if colon < rhs_all.len() { clean_label(rhs_all[colon + 1u64..rhs_all.len()].trim()) } else { "" }
+            // Strip optional cardinality quotes
+            let ltoks = split_outside_quotes(lhs, ' ')
+            let rtoks = split_outside_quotes(rhs, ' ')
+            if !ltoks.is_empty() && !rtoks.is_empty() {
+                let ln = ltoks[0u64]
+                let rn = rtoks[rtoks.len() - 1u64]
+                let u = cls_upsert(mut classes, mut map, ln)
+                let v = cls_upsert(mut classes, mut map, rn)
+                let dashed = fop.contains("..")
+                let kind: u8 = 6u8
+                let from = u
+                let to = v
+                if fop == "<|--" || fop == "<|.." { kind = 0u8; from = v; to = u }
+                else if fop == "--|>" || fop == "..|>" { kind = 0u8; from = u; to = v }
+                else if fop == "*--" { kind = 1u8; from = v; to = u }
+                else if fop == "--*" { kind = 1u8; from = u; to = v }
+                else if fop == "o--" { kind = 2u8; from = v; to = u }
+                else if fop == "--o" { kind = 2u8; from = u; to = v }
+                else if fop == "-->" || fop == "..>" { kind = 3u8; from = u; to = v }
+                else if fop == "<--" || fop == "<.." { kind = 3u8; from = v; to = u }
+                rels.push(ClassRel { from, to, kind, dashed, label: lbl })
+            }
+            continue
+        }
+
+        // Inline member: `Dog : +bark()`
+        let colon = find_substr(line, ":")
+        if colon < line.len() {
+            let nm = line[0u64..colon].trim()
+            let mem = line[colon + 1u64..line.len()].trim()
+            if !nm.is_empty() && !mem.is_empty() {
+                let ci = cls_upsert(mut classes, mut map, nm)
+                cls_add_member(mut classes[ci], mem)
+            }
+        }
+    }
+
+    if classes.is_empty() { return .None }
+
+    // Layering: superclasses / targets above subclasses
+    let n = classes.len()
+    for _ in 0u64..n {
+        for r in rels {
+            if r.kind == 0u8 {
+                // `from` inherits from `to` -> put `to` above `from`
+                if classes[r.from].layer <= classes[r.to].layer && classes[r.to].layer + 1u64 < n {
+                    classes[r.from].layer = classes[r.to].layer + 1u64
+                }
+            } else if r.from != r.to {
+                if classes[r.to].layer <= classes[r.from].layer && classes[r.from].layer + 1u64 < n {
+                    classes[r.to].layer = classes[r.from].layer + 1u64
+                }
+            }
+        }
+    }
+
+    let max_layer: u64 = 0u64
+    for i in 0u64..n {
+        if classes[i].layer > max_layer { max_layer = classes[i].layer }
+        let w = est_text_w(classes[i].name, 13.5) + 32.0
+        for f in classes[i].fields { let fw = est_text_w(f, 12.0) + 24.0; if fw > w { w = fw } }
+        for m in classes[i].methods { let mw = est_text_w(m, 12.0) + 24.0; if mw > w { w = mw } }
+        classes[i].w = if w > 120.0 { w } else { 120.0 }
+        let h = 32.0
+        if !classes[i].fields.is_empty() { h = h + classes[i].fields.len().to_f64() * 19.0 + 10.0 }
+        if !classes[i].methods.is_empty() { h = h + classes[i].methods.len().to_f64() * 19.0 + 10.0 }
+        classes[i].h = h
+    }
+
+    let pad = 24.0
+    let gap_x = 40.0
+    let gap_y = 56.0
+    let cur_y = pad
+    let total_w = pad * 2.0
+    for ly in 0u64..(max_layer + 1u64) {
+        let cur_x = pad
+        let row_h = 32.0
+        for i in 0u64..n {
+            if classes[i].layer == ly {
+                classes[i].x = cur_x
+                classes[i].y = cur_y
+                if classes[i].h > row_h { row_h = classes[i].h }
+                cur_x = cur_x + classes[i].w + gap_x
+            }
+        }
+        if cur_x - gap_x + pad > total_w { total_w = cur_x - gap_x + pad }
+        cur_y = cur_y + row_h + gap_y
+    }
+    let total_h = cur_y - gap_y + pad
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    for r in rels {
+        let a = classes[r.from]
+        let b = classes[r.to]
+        let (x0, y0, x1, y1) = if b.y + b.h <= a.y {
+            (a.x + a.w * 0.5, a.y, b.x + b.w * 0.5, b.y + b.h)
+        } else if a.y + a.h <= b.y {
+            (a.x + a.w * 0.5, a.y + a.h, b.x + b.w * 0.5, b.y)
+        } else if a.x < b.x {
+            (a.x + a.w, a.y + a.h * 0.5, b.x, b.y + b.h * 0.5)
+        } else {
+            (a.x, a.y + a.h * 0.5, b.x + b.w, b.y + b.h * 0.5)
+        }
+        let dash = if r.dashed { 5.0 } else { 0.0 }
+        cmds.push(.Line { x0, y0, x1, y1, lw: 1.5, rgba: p.line, dash })
+        if r.kind == 0u8 {
+            push_hollow_tri_head(mut cmds, x0, y0, x1, y1, 11.0, p.bg, p.line)
+        } else if r.kind == 1u8 {
+            push_diamond_head(mut cmds, x0, y0, x1, y1, 12.0, true, p.bg, p.line)
+        } else if r.kind == 2u8 {
+            push_diamond_head(mut cmds, x0, y0, x1, y1, 12.0, false, p.bg, p.line)
+        } else if r.kind == 3u8 {
+            push_open_arrow(mut cmds, x0, y0, x1, y1, 9.0, 1.5, p.line)
+        }
+        if !r.label.is_empty() {
+            let lw_lbl = est_text_w(r.label, 11.5) + 8.0
+            let mx = (x0 + x1) * 0.5
+            let my = (y0 + y1) * 0.5
+            cmds.push(.FillRect { x: mx - lw_lbl * 0.5, y: my - 9.0, w: lw_lbl, h: 18.0, r: 3.0, rgba: p.bg })
+            cmds.push(.Text { x: mx - lw_lbl * 0.5, y: my - 8.0, w: lw_lbl, text: r.label.clone(), size: 11.5, mono: false, bold: false, align: 1u8, rgba: p.muted })
+        }
+    }
+
+    for cb in classes {
+        cmds.push(.FillRect { x: cb.x, y: cb.y, w: cb.w, h: cb.h, r: 5.0, rgba: p.surface })
+        cmds.push(.FillRect { x: cb.x, y: cb.y, w: cb.w, h: 30.0, r: 5.0, rgba: p.header })
+        cmds.push(.StrokeRect { x: cb.x, y: cb.y, w: cb.w, h: cb.h, r: 5.0, lw: 1.5, rgba: p.accent })
+        cmds.push(.Text { x: cb.x + 8.0, y: cb.y + 6.0, w: cb.w - 16.0, text: cb.name.clone(), size: 13.5, mono: false, bold: true, align: 1u8, rgba: p.fg })
+        let cy = cb.y + 30.0
+        if !cb.fields.is_empty() {
+            cmds.push(.Line { x0: cb.x, y0: cy, x1: cb.x + cb.w, y1: cy, lw: 1.0, rgba: p.border, dash: 0.0 })
+            cy = cy + 5.0
+            for f in cb.fields {
+                cmds.push(.Text { x: cb.x + 10.0, y: cy, w: cb.w - 20.0, text: f.clone(), size: 12.0, mono: true, bold: false, align: 0u8, rgba: p.fg })
+                cy = cy + 19.0
+            }
+            cy = cy + 5.0
+        }
+        if !cb.methods.is_empty() {
+            cmds.push(.Line { x0: cb.x, y0: cy, x1: cb.x + cb.w, y1: cy, lw: 1.0, rgba: p.border, dash: 0.0 })
+            cy = cy + 5.0
+            for m in cb.methods {
+                cmds.push(.Text { x: cb.x + 10.0, y: cy, w: cb.w - 20.0, text: m.clone(), size: 12.0, mono: true, bold: false, align: 0u8, rgba: p.fg })
+                cy = cy + 19.0
+            }
+        }
+    }
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// 4. State Diagram (`stateDiagram` / `stateDiagram-v2`)
+// ============================================================================
+
+priv struct StNode {
+    id: str
+    label: str
+    kind: u8 // 0=normal, 1=start([*]), 2=end([*])
+    layer: u64
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+priv fn st_upsert(mut nodes: Vec<StNode>, mut map: Map<str, u64>, id: str, kind: u8) -> u64 {
+    if kind == 1u8 {
+        if map_get_u64(map, "__start__") is .Some(i) { return i }
+        let i = nodes.len()
+        map.insert("__start__", i)
+        nodes.push(StNode { id: "__start__", label: "", kind: 1u8, layer: 0u64, x: 0.0, y: 0.0, w: 22.0, h: 22.0 })
+        return i
+    }
+    if kind == 2u8 {
+        if map_get_u64(map, "__end__") is .Some(i) { return i }
+        let i = nodes.len()
+        map.insert("__end__", i)
+        nodes.push(StNode { id: "__end__", label: "", kind: 2u8, layer: 0u64, x: 0.0, y: 0.0, w: 24.0, h: 24.0 })
+        return i
+    }
+    if map_get_u64(map, id) is .Some(i) { return i }
+    let i = nodes.len()
+    map.insert(id.clone(), i)
+    nodes.push(StNode { id: id.clone(), label: clean_label(id), kind: 0u8, layer: 0u64, x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    i
+}
+
+priv fn render_state_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let nodes: Vec<StNode> = Vec.new<StNode>()
+    let map: Map<str, u64> = Map.new<str, u64>()
+    let edges: Vec<FcEdge> = Vec.new<FcEdge>()
+    let horizontal = false
+    let cur_comp: Option<str> = .None
+    let comp_children: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        let low = ascii_lower_str(line)
+        if low.starts_with("direction lr") || low.starts_with("direction rl") { horizontal = true; continue }
+        if low.starts_with("direction ") || low.starts_with("note ") { continue }
+        if line == "}" {
+            cur_comp = .None
+            continue
+        }
+        if low.starts_with("state ") {
+            if line.ends_with("{") {
+                let nm = line[6u64..line.len() - 1u64].trim()
+                if !nm.is_empty() {
+                    let _ = st_upsert(mut nodes, mut map, nm, 0u8)
+                    cur_comp = .Some(nm.clone())
+                    if !comp_children.contains(nm) {
+                        comp_children.insert(nm, Vec.new<str>())
+                    }
+                }
+                continue
+            }
+            let as_pos = find_substr(low, " as ")
+            if as_pos < line.len() {
+                let desc = clean_label(line[6u64..as_pos].trim())
+                let id = line[as_pos + 4u64..line.len()].trim()
+                let idx = st_upsert(mut nodes, mut map, id, 0u8)
+                nodes[idx].label = desc
+            }
+            continue
+        }
+        let ar = find_substr(line, "-->")
+        if ar < line.len() {
+            let lhs = line[0u64..ar].trim()
+            let rhs_all = line[ar + 3u64..line.len()].trim()
+            let colon = find_substr(rhs_all, ":")
+            let rhs = if colon < rhs_all.len() { rhs_all[0u64..colon].trim() } else { rhs_all.clone() }
+            let lbl = if colon < rhs_all.len() { clean_label(rhs_all[colon + 1u64..rhs_all.len()].trim()) } else { "" }
+            if !lhs.is_empty() && !rhs.is_empty() {
+                if cur_comp is .Some(comp_nm) {
+                    // Record child state names inside the composite state so outer diagram stays crisp & accurate!
+                    if lhs != "[*]" && comp_children.remove(comp_nm) is .Some(ch) {
+                        let dup = false
+                        for x in ch { if x == lhs { dup = true; break } }
+                        if !dup { ch.push(lhs.clone()) }
+                        comp_children.insert(comp_nm.clone(), move ch)
+                    }
+                    if rhs != "[*]" && comp_children.remove(comp_nm) is .Some(ch2) {
+                        let dup = false
+                        for x in ch2 { if x == rhs { dup = true; break } }
+                        if !dup { ch2.push(rhs.clone()) }
+                        comp_children.insert(comp_nm.clone(), move ch2)
+                    }
+                } else {
+                    let u = if lhs == "[*]" { st_upsert(mut nodes, mut map, lhs, 1u8) } else { st_upsert(mut nodes, mut map, lhs, 0u8) }
+                    let v = if rhs == "[*]" { st_upsert(mut nodes, mut map, rhs, 2u8) } else { st_upsert(mut nodes, mut map, rhs, 0u8) }
+                    edges.push(FcEdge { from: u, to: v, label: lbl, dashed: false })
+                }
+            }
+            continue
+        }
+        let colon = find_substr(line, ":")
+        if colon < line.len() {
+            let id = line[0u64..colon].trim()
+            let desc = clean_label(line[colon + 1u64..line.len()].trim())
+            if !id.is_empty() && !desc.is_empty() {
+                let idx = st_upsert(mut nodes, mut map, id, 0u8)
+                nodes[idx].label = "${id}: ${desc}"
+            }
+        }
+    }
+
+    // Annotate composite states with their inner substates cleanly (e.g. "Procesando [Preparando → Empaquetado]")
+    for i in 0u64..nodes.len() {
+        if nodes[i].kind == 0u8 && comp_children.get_view(nodes[i].id) is .Some(ch) && !ch.is_empty() {
+            let sub = std.bytes.Bytes.new()
+            sub.push_str(nodes[i].label)
+            sub.push_str(" (")
+            for ci in 0u64..ch.len() {
+                if ci > 0u64 { sub.push_str(" → ") }
+                sub.push_str(ch[ci])
+            }
+            sub.push_byte(')')
+            nodes[i].label = std.bytes.Bytes.into_str(move sub) ?? nodes[i].label.clone()
+        }
+    }
+
+    if nodes.is_empty() { return .None }
+    let n = nodes.len()
+    // BFS shortest distance from start/roots for clean cycle-friendly state layering!
+    let visited: Vec<bool> = Vec.new<bool>()
+    for _ in 0u64..n { visited.push(false) }
+    let queue: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..n {
+        if nodes[i].kind == 1u8 {
+            visited[i] = true
+            nodes[i].layer = 0u64
+            queue.push(i)
+        }
+    }
+    if queue.is_empty() {
+        visited[0u64] = true
+        queue.push(0u64)
+    }
+    let qh: u64 = 0u64
+    while qh < queue.len() {
+        let u = queue[qh]
+        qh = qh + 1u64
+        for e in edges {
+            if e.from == u && !visited[e.to] {
+                visited[e.to] = true
+                nodes[e.to].layer = nodes[u].layer + 1u64
+                queue.push(e.to)
+            }
+        }
+    }
+    let max_layer: u64 = 0u64
+    for i in 0u64..n {
+        if nodes[i].kind != 2u8 && nodes[i].layer > max_layer { max_layer = nodes[i].layer }
+    }
+    // Always place terminal `[*]` state at the bottom-most layer so all terminal transitions flow downward!
+    for i in 0u64..n {
+        if nodes[i].kind == 2u8 {
+            nodes[i].layer = max_layer + 1u64
+        }
+    }
+    max_layer = 0u64
+    for i in 0u64..n {
+        if nodes[i].layer > max_layer { max_layer = nodes[i].layer }
+        if nodes[i].kind == 0u8 {
+            let w = est_text_w(nodes[i].label, 13.0) + 30.0
+            nodes[i].w = if w > 88.0 { w } else { 88.0 }
+            nodes[i].h = 36.0
+        }
+    }
+
+    let pad = 26.0
+    let gap_main = 48.0
+    let gap_cross = 36.0
+    let total_w = 240.0
+    let total_h = pad * 2.0
+
+    if horizontal {
+        let cur_x = pad
+        for ly in 0u64..(max_layer + 1u64) {
+            let col_w = 24.0
+            let cur_y = pad
+            for i in 0u64..n {
+                if nodes[i].layer == ly {
+                    if nodes[i].w > col_w { col_w = nodes[i].w }
+                    nodes[i].x = cur_x
+                    nodes[i].y = cur_y
+                    cur_y = cur_y + nodes[i].h + gap_cross
+                }
+            }
+            if cur_y - gap_cross + pad > total_h { total_h = cur_y - gap_cross + pad }
+            cur_x = cur_x + col_w + gap_main
+        }
+        total_w = cur_x - gap_main + pad
+    } else {
+        // Center each layer horizontally!
+        let max_row_w = 180.0
+        for ly in 0u64..(max_layer + 1u64) {
+            let rw = 0.0
+            let cnt: u64 = 0u64
+            for i in 0u64..n {
+                if nodes[i].layer == ly { rw = rw + nodes[i].w; cnt = cnt + 1u64 }
+            }
+            if cnt > 1u64 { rw = rw + (cnt - 1u64).to_f64() * gap_cross }
+            if rw > max_row_w { max_row_w = rw }
+        }
+        total_w = max_row_w + pad * 2.0 + 48.0
+        let cur_y = pad
+        for ly in 0u64..(max_layer + 1u64) {
+            let rw = 0.0
+            let cnt: u64 = 0u64
+            let row_h = 24.0
+            for i in 0u64..n {
+                if nodes[i].layer == ly {
+                    rw = rw + nodes[i].w
+                    cnt = cnt + 1u64
+                    if nodes[i].h > row_h { row_h = nodes[i].h }
+                }
+            }
+            if cnt > 1u64 { rw = rw + (cnt - 1u64).to_f64() * gap_cross }
+            let cur_x = (total_w - rw) * 0.5
+            for i in 0u64..n {
+                if nodes[i].layer == ly {
+                    nodes[i].x = cur_x
+                    nodes[i].y = cur_y + (row_h - nodes[i].h) * 0.5
+                    cur_x = cur_x + nodes[i].w + gap_cross
+                }
+            }
+            cur_y = cur_y + row_h + gap_main
+        }
+        total_h = cur_y - gap_main + pad
+    }
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    for e in edges {
+        let a = nodes[e.from]
+        let b = nodes[e.to]
+        let is_back = if horizontal { b.x <= a.x } else { b.y <= a.y }
+        if is_back {
+            let x0 = a.x + a.w
+            let y0 = a.y + a.h * 0.5
+            let x1 = b.x + b.w
+            let y1 = b.y + b.h * 0.5
+            let cx = (if x0 > x1 { x0 } else { x1 }) + 38.0
+            let cy = (y0 + y1) * 0.5
+            cmds.push(.QuadBezier { x0, y0, cx, cy, x1, y1, lw: 1.5, rgba: p.line, dash: 0.0 })
+            push_arrow_head(mut cmds, cx, cy, x1, y1, 8.0, p.line)
+        } else {
+            let (x0, y0, x1, y1) = if horizontal {
+                (a.x + a.w, a.y + a.h * 0.5, b.x, b.y + b.h * 0.5)
+            } else {
+                (a.x + a.w * 0.5, a.y + a.h, b.x + b.w * 0.5, b.y)
+            }
+            cmds.push(.Line { x0, y0, x1, y1, lw: 1.5, rgba: p.line, dash: 0.0 })
+            push_arrow_head(mut cmds, x0, y0, x1, y1, 8.0, p.line)
+            if !e.label.is_empty() {
+                let lw_lbl = est_text_w(e.label, 11.5) + 18.0
+                let mx = (x0 + x1) * 0.5
+                let my = (y0 + y1) * 0.5
+                cmds.push(.FillRect { x: mx - lw_lbl * 0.5, y: my - 9.0, w: lw_lbl, h: 18.0, r: 3.0, rgba: p.bg })
+                cmds.push(.Text { x: mx - lw_lbl * 0.5, y: my - 8.0, w: lw_lbl, text: e.label.clone(), size: 11.5, mono: false, bold: false, align: 1u8, rgba: p.muted })
+            }
+        }
+    }
+
+    for nd in nodes {
+        if nd.kind == 1u8 {
+            cmds.push(.FillCircle { cx: nd.x + 11.0, cy: nd.y + 11.0, rx: 9.0, ry: 9.0, rgba: p.fg })
+        } else if nd.kind == 2u8 {
+            cmds.push(.StrokeCircle { cx: nd.x + 12.0, cy: nd.y + 12.0, rx: 10.0, ry: 10.0, lw: 1.8, rgba: p.fg, dash: 0.0 })
+            cmds.push(.FillCircle { cx: nd.x + 12.0, cy: nd.y + 12.0, rx: 5.5, ry: 5.5, rgba: p.fg })
+        } else {
+            cmds.push(.FillRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r: 10.0, rgba: p.surface })
+            cmds.push(.StrokeRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r: 10.0, lw: 1.5, rgba: p.accent })
+            cmds.push(.Text { x: nd.x + 8.0, y: nd.y + 9.0, w: nd.w - 16.0, text: nd.label.clone(), size: 13.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+        }
+    }
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// 5. Entity-Relationship Diagram (`erDiagram`)
+// ============================================================================
+
+priv struct ErEntity {
+    name: str
+    attrs: Vec<str>
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+priv struct ErRel {
+    from: u64
+    to: u64
+    left_card: str
+    right_card: str
+    dashed: bool
+    label: str
+}
+
+priv fn er_upsert(mut ents: Vec<ErEntity>, mut map: Map<str, u64>, name: str) -> u64 {
+    let k = name.trim()
+    if map_get_u64(map, k) is .Some(i) { return i }
+    let i = ents.len()
+    map.insert(k.clone(), i)
+    ents.push(ErEntity { name: k, attrs: Vec.new<str>(), x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    i
+}
+
+priv fn render_er_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let ents: Vec<ErEntity> = Vec.new<ErEntity>()
+    let map: Map<str, u64> = Map.new<str, u64>()
+    let rels: Vec<ErRel> = Vec.new<ErRel>()
+    let cur_ent: Option<u64> = .None
+
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() { continue }
+        if cur_ent is .Some(ei) {
+            if line == "}" { cur_ent = .None }
+            else { ents[ei].attrs.push(line) }
+            continue
+        }
+        if line.ends_with("{") {
+            let nm = line[0u64..line.len() - 1u64].trim()
+            if !nm.is_empty() {
+                cur_ent = .Some(er_upsert(mut ents, mut map, nm))
+            }
+            continue
+        }
+        // Look for `--` or `..` inside relationship token (`||--o{`, `}|..|{`, etc.)
+        let dpos = find_substr(line, "--")
+        let dashed = false
+        if dpos >= line.len() {
+            dpos = find_substr(line, "..")
+            dashed = true
+        }
+        if dpos < line.len() && dpos > 0u64 {
+            // Expand left/right across cardinality chars (`|`, `o`, `{`, `}`)
+            let b: [u8] = line
+            let ls = dpos
+            while ls > 0u64 && (b[ls - 1u64] == '|' || b[ls - 1u64] == 'o' || b[ls - 1u64] == '{' || b[ls - 1u64] == '}') {
+                ls = ls - 1u64
+            }
+            let re = dpos + 2u64
+            while re < b.len() && (b[re] == '|' || b[re] == 'o' || b[re] == '{' || b[re] == '}') {
+                re = re + 1u64
+            }
+            let lhs = line[0u64..ls].trim()
+            let lcard = line[ls..dpos].clone()
+            let rcard = line[dpos + 2u64..re].clone()
+            let rhs_all = line[re..b.len()].trim()
+            let colon = find_substr(rhs_all, ":")
+            let rhs = if colon < rhs_all.len() { rhs_all[0u64..colon].trim() } else { rhs_all.clone() }
+            let lbl = if colon < rhs_all.len() { clean_label(rhs_all[colon + 1u64..rhs_all.len()].trim()) } else { "" }
+            if !lhs.is_empty() && !rhs.is_empty() {
+                let u = er_upsert(mut ents, mut map, lhs)
+                let v = er_upsert(mut ents, mut map, rhs)
+                rels.push(ErRel { from: u, to: v, left_card: lcard, right_card: rcard, dashed, label: lbl })
+            }
+        }
+    }
+
+    if ents.is_empty() { return .None }
+    let pad = 26.0
+    let gap_x = 84.0
+    let gap_y = 68.0
+    for i in 0u64..ents.len() {
+        let w = est_text_w(ents[i].name, 13.0) + 36.0
+        for a in ents[i].attrs {
+            // Monospace glyphs are wider than proportional (~0.68x font_size)
+            let aw = a.len().to_f64() * 11.5 * 0.68 + 28.0
+            if aw > w { w = aw }
+        }
+        ents[i].w = if w > 136.0 { w } else { 136.0 }
+        ents[i].h = 30.0 + (if ents[i].attrs.is_empty() { 10.0 } else { ents[i].attrs.len().to_f64() * 21.0 + 10.0 })
+    }
+
+    // 2-row balanced grid when > 3 entities so wide schemas never shrink or collide!
+    let cols_per_row: u64 = if ents.len() <= 3u64 { ents.len() } else { (ents.len() + 1u64) / 2u64 }
+    let total_w = pad * 2.0
+    let cur_y = pad
+    let idx: u64 = 0u64
+    while idx < ents.len() {
+        let cur_x = pad
+        let row_h = 44.0
+        let c: u64 = 0u64
+        while c < cols_per_row && idx < ents.len() {
+            ents[idx].x = cur_x
+            ents[idx].y = cur_y
+            if ents[idx].h > row_h { row_h = ents[idx].h }
+            cur_x = cur_x + ents[idx].w + gap_x
+            idx = idx + 1u64
+            c = c + 1u64
+        }
+        if cur_x - gap_x + pad > total_w { total_w = cur_x - gap_x + pad }
+        cur_y = cur_y + row_h + gap_y
+    }
+    let total_h = cur_y - gap_y + pad + 12.0
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    for ri in 0u64..rels.len() {
+        let r = rels[ri]
+        let a = ents[r.from]
+        let b = ents[r.to]
+        let same_row = (a.y - b.y) > -5.0 && (a.y - b.y) < 5.0
+        let (x0, y0, x1, y1) = if same_row {
+            if a.x < b.x { (a.x + a.w, a.y + 24.0, b.x, b.y + 24.0) }
+            else { (a.x, a.y + 24.0, b.x + b.w, b.y + 24.0) }
+        } else if a.y < b.y {
+            (a.x + a.w * 0.5, a.y + a.h, b.x + b.w * 0.5, b.y)
+        } else {
+            (a.x + a.w * 0.5, a.y, b.x + b.w * 0.5, b.y + b.h)
+        }
+        let dash = if r.dashed { 5.0 } else { 0.0 }
+        cmds.push(.Line { x0, y0, x1, y1, lw: 1.5, rgba: p.line, dash })
+        // Crow's-foot markers on horizontal same-row connections
+        if same_row {
+            let dir = if x1 > x0 { 1.0 } else { -1.0 }
+            if r.left_card.contains("|") {
+                cmds.push(.Line { x0: x0 + dir * 7.0, y0: y0 - 6.0, x1: x0 + dir * 7.0, y1: y0 + 6.0, lw: 1.5, rgba: p.line, dash: 0.0 })
+                cmds.push(.Line { x0: x0 + dir * 11.0, y0: y0 - 6.0, x1: x0 + dir * 11.0, y1: y0 + 6.0, lw: 1.5, rgba: p.line, dash: 0.0 })
+            }
+            if r.right_card.contains("{") || r.right_card.contains("}") {
+                cmds.push(.Line { x0: x1 - dir * 12.0, y0, x1, y1: y1 - 7.0, lw: 1.5, rgba: p.line, dash: 0.0 })
+                cmds.push(.Line { x0: x1 - dir * 12.0, y0, x1, y1: y1 + 7.0, lw: 1.5, rgba: p.line, dash: 0.0 })
+                if r.right_card.contains("o") {
+                    cmds.push(.FillCircle { cx: x1 - dir * 16.0, cy: y1, rx: 4.0, ry: 4.0, rgba: p.bg })
+                    cmds.push(.StrokeCircle { cx: x1 - dir * 16.0, cy: y1, rx: 4.0, ry: 4.0, lw: 1.4, rgba: p.line, dash: 0.0 })
+                } else {
+                    cmds.push(.Line { x0: x1 - dir * 13.0, y0: y1 - 6.0, x1: x1 - dir * 13.0, y1: y1 + 6.0, lw: 1.5, rgba: p.line, dash: 0.0 })
+                }
+            } else if r.right_card.contains("|") {
+                cmds.push(.Line { x0: x1 - dir * 8.0, y0: y1 - 6.0, x1: x1 - dir * 8.0, y1: y1 + 6.0, lw: 1.5, rgba: p.line, dash: 0.0 })
+                if r.right_card.contains("o") {
+                    cmds.push(.FillCircle { cx: x1 - dir * 14.0, cy: y1, rx: 4.0, ry: 4.0, rgba: p.bg })
+                    cmds.push(.StrokeCircle { cx: x1 - dir * 14.0, cy: y1, rx: 4.0, ry: 4.0, lw: 1.4, rgba: p.line, dash: 0.0 })
+                }
+            }
+        }
+        if !r.label.is_empty() {
+            let lw_lbl = est_text_w(r.label, 11.5) + 16.0
+            let t = if same_row { 0.5 } else if ri % 2u64 == 0u64 { 0.34 } else { 0.66 }
+            let mx = x0 + (x1 - x0) * t
+            let my = if same_row { y0 - 18.0 } else { y0 + (y1 - y0) * t - 9.0 }
+            cmds.push(.FillRect { x: mx - lw_lbl * 0.5, y: my, w: lw_lbl, h: 18.0, r: 4.0, rgba: p.bg })
+            cmds.push(.Text { x: mx - lw_lbl * 0.5, y: my + 1.0, w: lw_lbl, text: r.label.clone(), size: 11.5, mono: false, bold: false, align: 1u8, rgba: p.muted })
+        }
+    }
+
+    for ent in ents {
+        cmds.push(.FillRect { x: ent.x, y: ent.y, w: ent.w, h: ent.h, r: 5.0, rgba: p.surface })
+        cmds.push(.FillRect { x: ent.x, y: ent.y, w: ent.w, h: 28.0, r: 5.0, rgba: p.header })
+        cmds.push(.StrokeRect { x: ent.x, y: ent.y, w: ent.w, h: ent.h, r: 5.0, lw: 1.5, rgba: p.accent })
+        cmds.push(.Text { x: ent.x + 8.0, y: ent.y + 6.0, w: ent.w - 16.0, text: ent.name.clone(), size: 13.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+        let cy = ent.y + 28.0
+        for ai in 0u64..ent.attrs.len() {
+            if ai % 2u64 == 1u64 {
+                cmds.push(.FillRect { x: ent.x + 1.0, y: cy, w: ent.w - 2.0, h: 21.0, r: 0.0, rgba: p.surface_alt })
+            }
+            cmds.push(.Line { x0: ent.x, y0: cy, x1: ent.x + ent.w, y1: cy, lw: 0.8, rgba: p.border, dash: 0.0 })
+            cmds.push(.Text { x: ent.x + 10.0, y: cy + 3.0, w: ent.w - 16.0, text: ent.attrs[ai].clone(), size: 11.5, mono: true, bold: false, align: 0u8, rgba: p.fg })
+            cy = cy + 21.0
+        }
+    }
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// 6. Gantt Chart (`gantt`)
+// ============================================================================
+
+priv struct GanttTask {
+    section: u64
+    name: str
+    id: str
+    start_day: f64
+    dur_days: f64
+    status: u8 // 0=normal, 1=done, 2=active, 3=crit
+}
+
+priv fn parse_ymd_days(s: str) -> Option<f64> {
+    let parts = split_outside_quotes(s.trim(), '-')
+    if parts.len() != 3u64 { return .None }
+    let y = parse_i64_prefix(parts[0u64])?
+    let m = parse_i64_prefix(parts[1u64])?
+    let d = parse_i64_prefix(parts[2u64])?
+    .Some((y * 365i64 + m * 30i64 + d).to_f64())
+}
+
+priv fn parse_duration_days(s: str) -> Option<f64> {
+    let t = ascii_lower_str(s.trim())
+    let n = parse_i64_prefix(t)?
+    if t.ends_with("w") { return .Some(n.to_f64() * 7.0) }
+    if t.ends_with("h") { return .Some(n.to_f64() / 24.0) }
+    if t.ends_with("d") { return .Some(n.to_f64()) }
+    .None
+}
+
+priv fn render_gantt_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let title = ""
+    let sections: Vec<str> = Vec.new<str>()
+    let tasks: Vec<GanttTask> = Vec.new<GanttTask>()
+    let end_by_id: Map<str, f64> = Map.new<str, f64>()
+    let last_end: f64 = 0.0
+    let has_base = false
+    let base_day: f64 = 0.0
+
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        let low = ascii_lower_str(line)
+        if low.starts_with("title ") { title = clean_label(line[6u64..line.len()].trim()); continue }
+        if low.starts_with("dateformat") || low.starts_with("axisformat") || low.starts_with("excludes") || low.starts_with("todaymarker") { continue }
+        if low.starts_with("section ") {
+            sections.push(clean_label(line[8u64..line.len()].trim()))
+            continue
+        }
+        let colon = find_substr(line, ":")
+        if colon < line.len() {
+            if sections.is_empty() { sections.push("Tasks") }
+            let sec_idx = sections.len() - 1u64
+            let name = clean_label(line[0u64..colon].trim())
+            let spec = line[colon + 1u64..line.len()].trim()
+            let toks = split_outside_quotes(spec, ',')
+            let status: u8 = 0u8
+            let id = ""
+            let start_opt: Option<f64> = .None
+            let dur: f64 = 10.0
+            for tok in toks {
+                let tl = ascii_lower_str(tok)
+                if tl == "done" { status = 1u8 }
+                else if tl == "active" { status = 2u8 }
+                else if tl == "crit" { status = 3u8 }
+                else if tl == "milestone" { dur = 2.0 }
+                else if tl.starts_with("after ") {
+                    let dep = tok[6u64..tok.len()].trim()
+                    if map_get_f64(end_by_id, dep) is .Some(ed) { start_opt = .Some(ed) }
+                } else if parse_ymd_days(tok) is .Some(day) {
+                    if !has_base { base_day = day; has_base = true }
+                    let rel = day - base_day
+                    if start_opt.is_none() { start_opt = .Some(rel) }
+                    else if start_opt is .Some(sd) && rel > sd { dur = rel - sd }
+                } else if parse_duration_days(tok) is .Some(d) {
+                    dur = d
+                } else if id.is_empty() {
+                    id = tok.clone()
+                }
+            }
+            let st = start_opt ?? last_end
+            last_end = st + dur
+            if !id.is_empty() { end_by_id.insert(id.clone(), last_end) }
+            tasks.push(GanttTask { section: sec_idx, name, id, start_day: st, dur_days: dur, status })
+        }
+    }
+
+    if tasks.is_empty() { return .None }
+    let min_d = tasks[0u64].start_day
+    let max_d = tasks[0u64].start_day + tasks[0u64].dur_days
+    for tk in tasks {
+        if tk.start_day < min_d { min_d = tk.start_day }
+        if tk.start_day + tk.dur_days > max_d { max_d = tk.start_day + tk.dur_days }
+    }
+    let span_d = if max_d - min_d > 1.0 { max_d - min_d } else { 1.0 }
+
+    let left_col = 140.0
+    let chart_w = 460.0
+    let pad_x = 20.0
+    let top_y = if title.is_empty() { 24.0 } else { 48.0 }
+    let row_h = 30.0
+    let total_w = pad_x + left_col + chart_w + pad_x
+    let total_h = top_y + tasks.len().to_f64() * row_h + 36.0
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    if !title.is_empty() {
+        cmds.push(.Text { x: 0.0, y: 12.0, w: total_w, text: title, size: 15.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+    }
+
+    // Gridlines (5 ticks)
+    let gx0 = pad_x + left_col
+    for ti in 0u64..6u64 {
+        let frac = ti.to_f64() / 5.0
+        let gx = gx0 + frac * chart_w
+        cmds.push(.Line { x0: gx, y0: top_y, x1: gx, y1: top_y + tasks.len().to_f64() * row_h, lw: 1.0, rgba: with_alpha(p.border, 0x60u32), dash: 3.0 })
+        let day_lbl = "Day ${(min_d + frac * span_d).to_i64()}"
+        cmds.push(.Text { x: gx - 28.0, y: top_y + tasks.len().to_f64() * row_h + 6.0, w: 56.0, text: day_lbl, size: 10.5, mono: false, bold: false, align: 1u8, rgba: p.muted })
+    }
+
+    for i in 0u64..tasks.len() {
+        let tk = tasks[i]
+        let ry = top_y + i.to_f64() * row_h
+        if i % 2u64 == 0u64 {
+            cmds.push(.FillRect { x: pad_x, y: ry, w: left_col + chart_w, h: row_h, r: 0.0, rgba: with_alpha(p.surface, 0x70u32) })
+        }
+        // Section label on first task of each section
+        if i == 0u64 || tasks[i - 1u64].section != tk.section {
+            cmds.push(.Text { x: pad_x + 6.0, y: ry + 7.0, w: left_col - 12.0, text: sections[tk.section].clone(), size: 12.0, mono: false, bold: true, align: 0u8, rgba: p.fg })
+        }
+        let bx = gx0 + ((tk.start_day - min_d) / span_d) * chart_w
+        let bw = (tk.dur_days / span_d) * chart_w
+        if bw < 8.0 { bw = 8.0 }
+        let bar_col = match tk.status {
+            1u8 => p.palette[1u64],
+            2u8 => p.palette[2u64],
+            3u8 => p.palette[4u64],
+            _ => p.palette[tk.section % 8u64],
+        }
+        cmds.push(.FillRect { x: bx, y: ry + 4.0, w: bw, h: row_h - 8.0, r: 4.0, rgba: bar_col })
+        let lbl_w = est_text_w(tk.name, 11.5)
+        if bw >= lbl_w + 10.0 {
+            cmds.push(.Text { x: bx + 6.0, y: ry + 7.0, w: bw - 12.0, text: tk.name.clone(), size: 11.5, mono: false, bold: false, align: 1u8, rgba: 0xffffffffu32 })
+        } else {
+            cmds.push(.Text { x: bx + bw + 6.0, y: ry + 7.0, w: lbl_w + 12.0, text: tk.name.clone(), size: 11.5, mono: false, bold: false, align: 0u8, rgba: p.fg })
+        }
+    }
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// 7. Pie Chart (`pie`)
+// ============================================================================
+
+priv fn render_pie_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let title = ""
+    let hdr = lines[0u64].trim()
+    let tpos = find_substr(ascii_lower_str(hdr), "title ")
+    if tpos < hdr.len() {
+        title = clean_label(hdr[tpos + 6u64..hdr.len()].trim())
+    }
+    let labels: Vec<str> = Vec.new<str>()
+    let values: Vec<f64> = Vec.new<f64>()
+    let total_val: f64 = 0.0
+
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        let low = ascii_lower_str(line)
+        if low.starts_with("title ") { title = clean_label(line[6u64..line.len()].trim()); continue }
+        let colon = find_substr(line, ":")
+        if colon < line.len() {
+            let lbl = clean_label(line[0u64..colon].trim())
+            if parse_f64_simple(line[colon + 1u64..line.len()].trim()) is .Some(v) && v > 0.0 {
+                labels.push(lbl)
+                values.push(v)
+                total_val = total_val + v
+            }
+        }
+    }
+    if labels.is_empty() || total_val <= 0.0 { return .None }
+
+    let rad = 96.0
+    let top_y = if title.is_empty() { 20.0 } else { 46.0 }
+    let cx = 28.0 + rad
+    let cy = top_y + rad
+    let legend_x = cx + rad + 36.0
+    let max_lbl_w = 120.0
+    for i in 0u64..labels.len() {
+        let pct = ((values[i] / total_val) * 100.0 + 0.5).to_i64()
+        let w = est_text_w("${labels[i]} (${pct}%)", 12.5) + 28.0
+        if w > max_lbl_w { max_lbl_w = w }
+    }
+    let total_w = legend_x + max_lbl_w + 20.0
+    let legend_h = labels.len().to_f64() * 24.0
+    let pie_bot = cy + rad + 22.0
+    let leg_bot = top_y + legend_h + 22.0
+    let total_h = if pie_bot > leg_bot { pie_bot } else { leg_bot }
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    if !title.is_empty() {
+        cmds.push(.Text { x: 0.0, y: 12.0, w: total_w, text: title, size: 15.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+    }
+
+    let pi = 3.141592653589793
+    let angle = -pi * 0.5
+    for i in 0u64..labels.len() {
+        let frac = values[i] / total_val
+        let sweep = frac * 2.0 * pi
+        let col = p.palette[i % 8u64]
+        cmds.push(.FillWedge { cx, cy, rad, a0: angle, a1: angle + sweep, rgba: col })
+        // Crisp separator line from center
+        cmds.push(.Line { x0: cx, y0: cy, x1: cx + rad * std.f64.cos(angle), y1: cy + rad * std.f64.sin(angle), lw: 1.4, rgba: p.bg, dash: 0.0 })
+        // Percentage label on slice if >= 6%
+        if frac >= 0.06 {
+            let mid = angle + sweep * 0.5
+            let lx = cx + rad * 0.62 * std.f64.cos(mid)
+            let ly = cy + rad * 0.62 * std.f64.sin(mid)
+            let pct = (frac * 100.0 + 0.5).to_i64()
+            cmds.push(.Text { x: lx - 24.0, y: ly - 8.0, w: 48.0, text: "${pct}%", size: 11.5, mono: false, bold: true, align: 1u8, rgba: 0xffffffffu32 })
+        }
+        // Legend entry
+        let ly = top_y + 18.0 + i.to_f64() * 24.0
+        let pct = (frac * 100.0 + 0.5).to_i64()
+        cmds.push(.FillRect { x: legend_x, y: ly + 2.0, w: 14.0, h: 14.0, r: 3.0, rgba: col })
+        cmds.push(.Text { x: legend_x + 22.0, y: ly, w: max_lbl_w, text: "${labels[i]} (${pct}%)", size: 12.5, mono: false, bold: false, align: 0u8, rgba: p.fg })
+        angle = angle + sweep
+    }
+    cmds.push(.StrokeCircle { cx, cy, rx: rad, ry: rad, lw: 1.4, rgba: p.bg, dash: 0.0 })
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// 8. Mindmap (`mindmap`)
+// ============================================================================
+
+priv struct MmNode {
+    label: str
+    indent: u64
+    parent: Option<u64>
+    branch_color: u64
+    depth: u64
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+priv fn strip_mm_shape(s: str) -> str {
+    let t = s.trim()
+    // Handle `root((text))` or `id[text]` or `((text))`
+    let b: [u8] = t
+    let open_pos: u64 = b.len()
+    for i in 0u64..b.len() {
+        if b[i] == '(' || b[i] == '[' || b[i] == '{' { open_pos = i; break }
+    }
+    if open_pos < b.len() {
+        let rest = t[open_pos..b.len()].clone()
+        while rest.len() >= 2u64 {
+            let rb: [u8] = rest
+            let f = rb[0u64]
+            let l = rb[rest.len() - 1u64]
+            if (f == '(' && l == ')') || (f == '[' && l == ']') || (f == '{' && l == '}') {
+                rest = rest[1u64..rest.len() - 1u64].clone()
+            } else {
+                break
+            }
+        }
+        if !rest.is_empty() { return clean_label(rest) }
+    }
+    clean_label(t)
+}
+
+priv fn render_mindmap_diagram(src: str, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let nodes: Vec<MmNode> = Vec.new<MmNode>()
+    let started = false
+
+    for raw in src.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("%%") { continue }
+        if !started { started = true; continue } // skip `mindmap` header
+        let b: [u8] = raw
+        let ind: u64 = 0u64
+        while ind < b.len() && (b[ind] == ' ' || b[ind] == '\t') { ind = ind + 1u64 }
+        let label = strip_mm_shape(trimmed)
+        if label.is_empty() { continue }
+
+        let parent: Option<u64> = .None
+        let j = nodes.len()
+        while j > 0u64 {
+            j = j - 1u64
+            if nodes[j].indent < ind {
+                parent = .Some(j)
+                break
+            }
+        }
+        let depth: u64 = if parent is .Some(pi) { nodes[pi].depth + 1u64 } else { 0u64 }
+        let bcol: u64 = if depth == 0u64 { 0u64 }
+            else if depth == 1u64 { nodes.len() }
+            else if parent is .Some(pi) { nodes[pi].branch_color } else { 0u64 }
+        let fsz = if depth == 0u64 { 14.0 } else { 12.5 }
+        let w = est_text_w(label, fsz) + 26.0
+        let h = if depth == 0u64 { 40.0 } else { 30.0 }
+        nodes.push(MmNode { label, indent: ind, parent, branch_color: bcol, depth, x: 0.0, y: 0.0, w, h })
+    }
+
+    if nodes.is_empty() { return .None }
+    let n = nodes.len()
+
+    // Compute leaf row Y positions in DFS order (nodes are already in DFS order!)
+    let pad = 24.0
+    let gap_x = 46.0
+    let gap_y = 14.0
+    let leaf_y = pad
+    let has_child: Vec<bool> = Vec.new<bool>()
+    for _ in 0u64..n { has_child.push(false) }
+    for nd in nodes { if nd.parent is .Some(pi) { has_child[pi] = true } }
+
+    // Depth X offsets
+    let max_depth: u64 = 0u64
+    for nd in nodes { if nd.depth > max_depth { max_depth = nd.depth } }
+    let depth_w: Vec<f64> = Vec.new<f64>()
+    for _ in 0u64..(max_depth + 1u64) { depth_w.push(0.0) }
+    for nd in nodes { if nd.w > depth_w[nd.depth] { depth_w[nd.depth] = nd.w } }
+    let depth_x: Vec<f64> = Vec.new<f64>()
+    let cx = pad
+    for d in 0u64..(max_depth + 1u64) {
+        depth_x.push(cx)
+        cx = cx + depth_w[d] + gap_x
+    }
+    let total_w = cx - gap_x + pad
+
+    for i in 0u64..n {
+        nodes[i].x = depth_x[nodes[i].depth]
+        if !has_child[i] {
+            nodes[i].y = leaf_y
+            leaf_y = leaf_y + nodes[i].h + gap_y
+        }
+    }
+    // Bottom-up average Y for internal nodes
+    let k = n
+    while k > 0u64 {
+        k = k - 1u64
+        if has_child[k] {
+            let min_y = 1000000.0
+            let max_y = -1000000.0
+            for c in 0u64..n {
+                if nodes[c].parent is .Some(pi) && pi == k {
+                    let cy = nodes[c].y + nodes[c].h * 0.5
+                    if cy < min_y { min_y = cy }
+                    if cy > max_y { max_y = cy }
+                }
+            }
+            nodes[k].y = (min_y + max_y) * 0.5 - nodes[k].h * 0.5
+        }
+    }
+    let total_h = leaf_y - gap_y + pad
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    for i in 0u64..n {
+        if nodes[i].parent is .Some(pi) {
+            let par = nodes[pi]
+            let ch = nodes[i]
+            let x0 = par.x + par.w
+            let y0 = par.y + par.h * 0.5
+            let x1 = ch.x
+            let y1 = ch.y + ch.h * 0.5
+            let col = p.palette[ch.branch_color % 8u64]
+            cmds.push(.QuadBezier { x0, y0, cx: (x0 + x1) * 0.5, cy: y1, x1, y1, lw: 2.0, rgba: col, dash: 0.0 })
+        }
+    }
+    for nd in nodes {
+        let col = if nd.depth == 0u64 { p.accent } else { p.palette[nd.branch_color % 8u64] }
+        let fill = if nd.depth == 0u64 { col } else { with_alpha(col, if dark { 0x38u32 } else { 0x26u32 }) }
+        let tcol = if nd.depth == 0u64 { 0xffffffffu32 } else { p.fg }
+        let r = nd.h * 0.5
+        cmds.push(.FillRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r, rgba: fill })
+        cmds.push(.StrokeRect { x: nd.x, y: nd.y, w: nd.w, h: nd.h, r, lw: 1.6, rgba: col })
+        let fsz = if nd.depth == 0u64 { 14.0 } else { 12.5 }
+        cmds.push(.Text { x: nd.x + 8.0, y: nd.y + (nd.h - fsz * 1.25) * 0.5, w: nd.w - 16.0, text: nd.label.clone(), size: fsz, mono: false, bold: nd.depth <= 1u64, align: 1u8, rgba: tcol })
+    }
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// 9. User Journey (`journey`)
+// ============================================================================
+
+priv struct JourneyTask {
+    section: u64
+    name: str
+    score: i64
+    actors: Vec<str>
+}
+
+priv fn render_journey_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let title = ""
+    let sections: Vec<str> = Vec.new<str>()
+    let tasks: Vec<JourneyTask> = Vec.new<JourneyTask>()
+    let all_actors: Vec<str> = Vec.new<str>()
+    let actor_map: Map<str, u64> = Map.new<str, u64>()
+
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        let low = ascii_lower_str(line)
+        if low.starts_with("title ") { title = clean_label(line[6u64..line.len()].trim()); continue }
+        if low.starts_with("section ") { sections.push(clean_label(line[8u64..line.len()].trim())); continue }
+        let parts = split_outside_quotes(line, ':')
+        if parts.len() >= 2u64 {
+            if sections.is_empty() { sections.push("Journey") }
+            let name = clean_label(parts[0u64])
+            let score = parse_i64_prefix(parts[1u64]) ?? 3i64
+            let clamped_s = if score < 1i64 { 1i64 } else if score > 5i64 { 5i64 } else { score }
+            let actors: Vec<str> = Vec.new<str>()
+            if parts.len() >= 3u64 {
+                for a in split_outside_quotes(parts[2u64], ',') {
+                    let at = a.trim()
+                    if !at.is_empty() {
+                        if !actor_map.contains(at) {
+                            actor_map.insert(at.clone(), all_actors.len())
+                            all_actors.push(at.clone())
+                        }
+                        actors.push(at)
+                    }
+                }
+            }
+            tasks.push(JourneyTask { section: sections.len() - 1u64, name, score: clamped_s, actors })
+        }
+    }
+
+    if tasks.is_empty() { return .None }
+    let pad = 24.0
+    let card_w = 132.0
+    let card_gap = 18.0
+    let top_y = if title.is_empty() { 20.0 } else { 46.0 }
+    let sec_y = top_y
+    let chart_top = sec_y + 42.0
+    let chart_h = 150.0
+    let total_w = pad * 2.0 + tasks.len().to_f64() * (card_w + card_gap) - card_gap
+    let total_h = chart_top + chart_h + (if all_actors.is_empty() { 24.0 } else { 52.0 })
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    if !title.is_empty() {
+        cmds.push(.Text { x: 0.0, y: 12.0, w: total_w, text: title, size: 15.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+    }
+
+    // Section header bands
+    let i: u64 = 0u64
+    while i < tasks.len() {
+        let sec = tasks[i].section
+        let j = i
+        while j < tasks.len() && tasks[j].section == sec { j = j + 1u64 }
+        let sx = pad + i.to_f64() * (card_w + card_gap)
+        let sw = (j - i).to_f64() * (card_w + card_gap) - card_gap
+        let scol = p.palette[sec % 8u64]
+        cmds.push(.FillRect { x: sx, y: sec_y, w: sw, h: 28.0, r: 5.0, rgba: with_alpha(scol, if dark { 0x45u32 } else { 0x30u32 }) })
+        cmds.push(.StrokeRect { x: sx, y: sec_y, w: sw, h: 28.0, r: 5.0, lw: 1.2, rgba: scol })
+        cmds.push(.Text { x: sx + 6.0, y: sec_y + 6.0, w: sw - 12.0, text: sections[sec].clone(), size: 12.5, mono: false, bold: true, align: 1u8, rgba: p.fg })
+        i = j
+    }
+
+    // Midline & tasks positioned by score (5 = top, 1 = bottom)
+    let mid_y = chart_top + chart_h * 0.5
+    cmds.push(.Line { x0: pad, y0: mid_y, x1: total_w - pad, y1: mid_y, lw: 1.2, rgba: with_alpha(p.border, 0x80u32), dash: 4.0 })
+    for ti in 0u64..tasks.len() {
+        let tk = tasks[ti]
+        let tx = pad + ti.to_f64() * (card_w + card_gap)
+        let ty = chart_top + (5i64 - tk.score).to_f64() * ((chart_h - 46.0) / 4.0)
+        let score_col = if tk.score >= 4i64 { p.palette[1u64] } else if tk.score == 3i64 { p.palette[2u64] } else { p.palette[4u64] }
+        cmds.push(.Line { x0: tx + card_w * 0.5, y0: sec_y + 28.0, x1: tx + card_w * 0.5, y1: ty, lw: 1.0, rgba: with_alpha(p.border, 0x80u32), dash: 3.0 })
+        cmds.push(.FillRect { x: tx, y: ty, w: card_w, h: 42.0, r: 6.0, rgba: p.surface })
+        cmds.push(.StrokeRect { x: tx, y: ty, w: card_w, h: 42.0, r: 6.0, lw: 1.5, rgba: score_col })
+        cmds.push(.Text { x: tx + 6.0, y: ty + 6.0, w: card_w - 30.0, text: tk.name.clone(), size: 12.0, mono: false, bold: false, align: 0u8, rgba: p.fg })
+        // Score badge
+        cmds.push(.FillCircle { cx: tx + card_w - 15.0, cy: ty + 15.0, rx: 10.0, ry: 10.0, rgba: score_col })
+        cmds.push(.Text { x: tx + card_w - 25.0, y: ty + 8.0, w: 20.0, text: "${tk.score}", size: 11.0, mono: false, bold: true, align: 1u8, rgba: 0xffffffffu32 })
+        // Actor dots
+        for ai in 0u64..tk.actors.len() {
+            let aidx = actor_map.get(tk.actors[ai]) ?? 0u64
+            cmds.push(.FillCircle { cx: tx + 12.0 + ai.to_f64() * 14.0, cy: ty + 33.0, rx: 4.5, ry: 4.5, rgba: p.palette[(aidx + 3u64) % 8u64] })
+        }
+    }
+
+    // Actor legend
+    if !all_actors.is_empty() {
+        let lx = pad
+        let ly = chart_top + chart_h + 14.0
+        for ai in 0u64..all_actors.len() {
+            let col = p.palette[(ai + 3u64) % 8u64]
+            cmds.push(.FillCircle { cx: lx + 6.0, cy: ly + 8.0, rx: 5.0, ry: 5.0, rgba: col })
+            let aw = est_text_w(all_actors[ai], 12.0) + 12.0
+            cmds.push(.Text { x: lx + 16.0, y: ly, w: aw, text: all_actors[ai].clone(), size: 12.0, mono: false, bold: false, align: 0u8, rgba: p.muted })
+            lx = lx + 16.0 + aw + 12.0
+        }
+    }
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// 10. Git Graph (`gitGraph`)
+// ============================================================================
+
+priv struct GitCommit {
+    id: str
+    tag: str
+    branch: u64
+    parent_branch: Option<u64>
+    parent_idx: Option<u64>
+    merge_idx: Option<u64>
+    x: f64
+    y: f64
+}
+
+priv fn extract_quoted_field(line: str, field: str) -> str {
+    let pos = find_substr(ascii_lower_str(line), field)
+    if pos >= line.len() { return "" }
+    let q1 = find_substr_from(line, pos + field.len(), "\"")
+    if q1 >= line.len() { return "" }
+    let q2 = find_substr_from(line, q1 + 1u64, "\"")
+    if q2 >= line.len() { return "" }
+    line[q1 + 1u64..q2].clone()
+}
+
+priv fn render_gitgraph_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let branches: Vec<str> = ["main"]
+    let branch_map: Map<str, u64> = Map.new<str, u64>()
+    branch_map.insert("main", 0u64)
+    let branch_head: Vec<Option<u64>> = [.None]
+    let cur_branch: u64 = 0u64
+    let commits: Vec<GitCommit> = Vec.new<GitCommit>()
+
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        let low = ascii_lower_str(line)
+        if low.starts_with("commit") {
+            let cid = extract_quoted_field(line, "id:")
+            if cid.is_empty() { cid = "c${commits.len() + 1u64}" }
+            let tag = extract_quoted_field(line, "tag:")
+            let idx = commits.len()
+            let prev = branch_head[cur_branch]
+            commits.push(GitCommit { id: cid, tag, branch: cur_branch, parent_branch: .None, parent_idx: prev, merge_idx: .None, x: 0.0, y: 0.0 })
+            branch_head[cur_branch] = .Some(idx)
+        } else if low.starts_with("branch ") {
+            let nm = clean_label(line[7u64..line.len()].trim())
+            if !nm.is_empty() && !branch_map.contains(nm) {
+                let bi = branches.len()
+                branches.push(nm.clone())
+                branch_map.insert(nm, bi)
+                branch_head.push(branch_head[cur_branch])
+                cur_branch = bi
+            }
+        } else if low.starts_with("checkout ") || low.starts_with("switch ") {
+            let sp = find_substr(line, " ")
+            let nm = clean_label(line[sp + 1u64..line.len()].trim())
+            if map_get_u64(branch_map, nm) is .Some(bi) { cur_branch = bi }
+        } else if low.starts_with("merge ") {
+            let rest = line[6u64..line.len()].trim()
+            let sp = find_substr(rest, " ")
+            let nm = clean_label(if sp < rest.len() { rest[0u64..sp].clone() } else { rest.clone() })
+            let tag = extract_quoted_field(line, "tag:")
+            let merge_from: Option<u64> = if map_get_u64(branch_map, nm) is .Some(bi) { branch_head[bi] } else { .None }
+            let idx = commits.len()
+            let prev = branch_head[cur_branch]
+            commits.push(GitCommit { id: "m${idx + 1u64}", tag, branch: cur_branch, parent_branch: .None, parent_idx: prev, merge_idx: merge_from, x: 0.0, y: 0.0 })
+            branch_head[cur_branch] = .Some(idx)
+        } else if low.starts_with("cherry-pick") {
+            let cid = extract_quoted_field(line, "id:")
+            if cid.is_empty() { cid = "cp${commits.len() + 1u64}" }
+            let idx = commits.len()
+            let prev = branch_head[cur_branch]
+            commits.push(GitCommit { id: cid, tag: "", branch: cur_branch, parent_branch: .None, parent_idx: prev, merge_idx: .None, x: 0.0, y: 0.0 })
+            branch_head[cur_branch] = .Some(idx)
+        }
+    }
+
+    if commits.is_empty() { return .None }
+    let label_col = 104.0
+    let pad_x = 24.0
+    let pad_y = 28.0
+    let step_x = 68.0
+    let lane_h = 52.0
+
+    for i in 0u64..commits.len() {
+        commits[i].x = pad_x + label_col + i.to_f64() * step_x + 24.0
+        commits[i].y = pad_y + commits[i].branch.to_f64() * lane_h + 16.0
+    }
+    let total_w = pad_x + label_col + commits.len().to_f64() * step_x + 40.0
+    let total_h = pad_y * 2.0 + branches.len().to_f64() * lane_h + 16.0
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    // Branch lanes & pills
+    for bi in 0u64..branches.len() {
+        let ly = pad_y + bi.to_f64() * lane_h + 16.0
+        let col = p.palette[bi % 8u64]
+        cmds.push(.Line { x0: pad_x + label_col, y0: ly, x1: total_w - pad_x, y1: ly, lw: 1.5, rgba: with_alpha(col, 0x60u32), dash: 4.0 })
+        cmds.push(.FillRect { x: pad_x, y: ly - 12.0, w: label_col - 14.0, h: 24.0, r: 5.0, rgba: col })
+        cmds.push(.Text { x: pad_x + 4.0, y: ly - 8.0, w: label_col - 22.0, text: branches[bi].clone(), size: 12.0, mono: true, bold: true, align: 1u8, rgba: 0xffffffffu32 })
+    }
+    // Commit parent & merge edges
+    for c in commits {
+        let col = p.palette[c.branch % 8u64]
+        if c.parent_idx is .Some(pi) {
+            let par = commits[pi]
+            if par.branch == c.branch {
+                cmds.push(.Line { x0: par.x, y0: par.y, x1: c.x, y1: c.y, lw: 2.5, rgba: col, dash: 0.0 })
+            } else {
+                cmds.push(.QuadBezier { x0: par.x, y0: par.y, cx: par.x + 18.0, cy: c.y, x1: c.x, y1: c.y, lw: 2.5, rgba: col, dash: 0.0 })
+            }
+        }
+        if c.merge_idx is .Some(mi) {
+            let mc = commits[mi]
+            let mcol = p.palette[mc.branch % 8u64]
+            cmds.push(.QuadBezier { x0: mc.x, y0: mc.y, cx: c.x - 16.0, cy: mc.y, x1: c.x, y1: c.y, lw: 2.5, rgba: mcol, dash: 0.0 })
+        }
+    }
+    // Commit nodes & labels
+    for c in commits {
+        let col = p.palette[c.branch % 8u64]
+        if c.merge_idx.is_some() {
+            cmds.push(.FillCircle { cx: c.x, cy: c.y, rx: 9.0, ry: 9.0, rgba: p.bg })
+            cmds.push(.StrokeCircle { cx: c.x, cy: c.y, rx: 9.0, ry: 9.0, lw: 2.5, rgba: col, dash: 0.0 })
+            cmds.push(.FillCircle { cx: c.x, cy: c.y, rx: 4.0, ry: 4.0, rgba: col })
+        } else {
+            cmds.push(.FillCircle { cx: c.x, cy: c.y, rx: 8.0, ry: 8.0, rgba: col })
+        }
+        cmds.push(.Text { x: c.x - 28.0, y: c.y + 13.0, w: 56.0, text: c.id.clone(), size: 10.5, mono: true, bold: false, align: 1u8, rgba: p.muted })
+        if !c.tag.is_empty() {
+            let tw = est_text_w(c.tag, 10.5) + 12.0
+            cmds.push(.FillRect { x: c.x - tw * 0.5, y: c.y - 28.0, w: tw, h: 17.0, r: 4.0, rgba: p.note_bg })
+            cmds.push(.StrokeRect { x: c.x - tw * 0.5, y: c.y - 28.0, w: tw, h: 17.0, r: 4.0, lw: 1.0, rgba: p.note_border })
+            cmds.push(.Text { x: c.x - tw * 0.5 + 3.0, y: c.y - 26.0, w: tw - 6.0, text: c.tag.clone(), size: 10.5, mono: false, bold: true, align: 1u8, rgba: p.fg })
+        }
+    }
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// 11. Timeline (`timeline`)
+// ============================================================================
+
+priv struct TimelineCol {
+    period: str
+    events: Vec<str>
+}
+
+priv fn render_timeline_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let title = ""
+    let cols: Vec<TimelineCol> = Vec.new<TimelineCol>()
+
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        let low = ascii_lower_str(line)
+        if low.starts_with("title ") { title = clean_label(line[6u64..line.len()].trim()); continue }
+        if low.starts_with("section ") { continue }
+        if line.starts_with(":") {
+            if !cols.is_empty() {
+                let last = cols.len() - 1u64
+                for ev in split_outside_quotes(line[1u64..line.len()].trim(), ':') {
+                    cols[last].events.push(clean_label(ev))
+                }
+            }
+            continue
+        }
+        let parts = split_outside_quotes(line, ':')
+        if !parts.is_empty() {
+            let evs: Vec<str> = Vec.new<str>()
+            for pi in 1u64..parts.len() { evs.push(clean_label(parts[pi])) }
+            cols.push(TimelineCol { period: clean_label(parts[0u64]), events: evs })
+        }
+    }
+
+    if cols.is_empty() { return .None }
+    let pad = 24.0
+    let col_w = 136.0
+    let col_gap = 20.0
+    let top_y = if title.is_empty() { 20.0 } else { 48.0 }
+    let max_ev: u64 = 1u64
+    for c in cols { if c.events.len() > max_ev { max_ev = c.events.len() } }
+    let total_w = pad * 2.0 + cols.len().to_f64() * (col_w + col_gap) - col_gap
+    let total_h = top_y + 44.0 + 24.0 + max_ev.to_f64() * 44.0 + pad
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    if !title.is_empty() {
+        cmds.push(.Text { x: 0.0, y: 12.0, w: total_w, text: title, size: 15.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+    }
+
+    let spine_y = top_y + 48.0
+    cmds.push(.Line { x0: pad, y0: spine_y, x1: total_w - pad, y1: spine_y, lw: 2.5, rgba: p.line, dash: 0.0 })
+    push_arrow_head(mut cmds, total_w - pad - 14.0, spine_y, total_w - pad + 4.0, spine_y, 9.0, p.line)
+
+    for ci in 0u64..cols.len() {
+        let col = p.palette[ci % 8u64]
+        let cx = pad + ci.to_f64() * (col_w + col_gap)
+        let mid_x = cx + col_w * 0.5
+        cmds.push(.FillRect { x: cx, y: top_y, w: col_w, h: 34.0, r: 6.0, rgba: col })
+        cmds.push(.Text { x: cx + 6.0, y: top_y + 8.0, w: col_w - 12.0, text: cols[ci].period.clone(), size: 13.0, mono: false, bold: true, align: 1u8, rgba: 0xffffffffu32 })
+        cmds.push(.FillCircle { cx: mid_x, cy: spine_y, rx: 5.5, ry: 5.5, rgba: col })
+
+        let ey = spine_y + 18.0
+        for ev in cols[ci].events {
+            cmds.push(.Line { x0: mid_x, y0: spine_y + 5.5, x1: mid_x, y1: ey, lw: 1.2, rgba: with_alpha(col, 0xa0u32), dash: 3.0 })
+            cmds.push(.FillRect { x: cx, y: ey, w: col_w, h: 34.0, r: 5.0, rgba: p.surface })
+            cmds.push(.StrokeRect { x: cx, y: ey, w: col_w, h: 34.0, r: 5.0, lw: 1.3, rgba: col })
+            cmds.push(.Text { x: cx + 6.0, y: ey + 8.0, w: col_w - 12.0, text: ev.clone(), size: 12.0, mono: false, bold: false, align: 1u8, rgba: p.fg })
+            ey = ey + 44.0
+        }
+    }
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// 12. Quadrant Chart (`quadrantChart`)
+// ============================================================================
+
+priv struct QuadPt {
+    label: str
+    x: f64
+    y: f64
+}
+
+priv fn render_quadrant_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
+    let p = diagram_palette(dark)
+    let title = ""
+    let x_lo = ""
+    let x_hi = ""
+    let y_lo = ""
+    let y_hi = ""
+    let q1 = ""
+    let q2 = ""
+    let q3 = ""
+    let q4 = ""
+    let pts: Vec<QuadPt> = Vec.new<QuadPt>()
+
+    for li in 1u64..lines.len() {
+        let line = lines[li].trim()
+        let low = ascii_lower_str(line)
+        if low.starts_with("title ") { title = clean_label(line[6u64..line.len()].trim()); continue }
+        if low.starts_with("x-axis ") {
+            let rest = line[7u64..line.len()].trim()
+            let ar = find_substr(rest, "-->")
+            if ar < rest.len() {
+                x_lo = clean_label(rest[0u64..ar].trim())
+                x_hi = clean_label(rest[ar + 3u64..rest.len()].trim())
+            } else { x_lo = clean_label(rest) }
+            continue
+        }
+        if low.starts_with("y-axis ") {
+            let rest = line[7u64..line.len()].trim()
+            let ar = find_substr(rest, "-->")
+            if ar < rest.len() {
+                y_lo = clean_label(rest[0u64..ar].trim())
+                y_hi = clean_label(rest[ar + 3u64..rest.len()].trim())
+            } else { y_lo = clean_label(rest) }
+            continue
+        }
+        if low.starts_with("quadrant-1 ") { q1 = clean_label(line[11u64..line.len()].trim()); continue }
+        if low.starts_with("quadrant-2 ") { q2 = clean_label(line[11u64..line.len()].trim()); continue }
+        if low.starts_with("quadrant-3 ") { q3 = clean_label(line[11u64..line.len()].trim()); continue }
+        if low.starts_with("quadrant-4 ") { q4 = clean_label(line[11u64..line.len()].trim()); continue }
+
+        // Point: `Campaign A: [0.3, 0.6]`
+        let colon = find_substr(line, ":")
+        let lb = find_substr(line, "[")
+        let rb = find_substr(line, "]")
+        if colon < lb && lb < rb && rb < line.len() {
+            let lbl = clean_label(line[0u64..colon].trim())
+            let coords = split_outside_quotes(line[lb + 1u64..rb].clone(), ',')
+            if coords.len() >= 2u64 {
+                if parse_f64_simple(coords[0u64]) is .Some(xv) && parse_f64_simple(coords[1u64]) is .Some(yv) {
+                    let cx = if xv < 0.0 { 0.0 } else if xv > 1.0 { 1.0 } else { xv }
+                    let cy = if yv < 0.0 { 0.0 } else if yv > 1.0 { 1.0 } else { yv }
+                    pts.push(QuadPt { label: lbl, x: cx, y: cy })
+                }
+            }
+        }
+    }
+
+    let left_m = 110.0
+    let top_m = if title.is_empty() { 26.0 } else { 48.0 }
+    let gw = 380.0
+    let gh = 300.0
+    let total_w = left_m + gw + 28.0
+    let total_h = top_m + gh + 44.0
+
+    let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
+    if !title.is_empty() {
+        cmds.push(.Text { x: 0.0, y: 12.0, w: total_w, text: title, size: 15.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
+    }
+
+    let hw = gw * 0.5
+    let hh = gh * 0.5
+    let gx = left_m
+    let gy = top_m
+    let a = if dark { 0x22u32 } else { 0x18u32 }
+    // Q2 top-left, Q1 top-right, Q3 bottom-left, Q4 bottom-right
+    cmds.push(.FillRect { x: gx, y: gy, w: hw, h: hh, r: 0.0, rgba: with_alpha(p.palette[0u64], a) })
+    cmds.push(.FillRect { x: gx + hw, y: gy, w: hw, h: hh, r: 0.0, rgba: with_alpha(p.palette[1u64], a) })
+    cmds.push(.FillRect { x: gx, y: gy + hh, w: hw, h: hh, r: 0.0, rgba: with_alpha(p.palette[4u64], a) })
+    cmds.push(.FillRect { x: gx + hw, y: gy + hh, w: hw, h: hh, r: 0.0, rgba: with_alpha(p.palette[2u64], a) })
+    cmds.push(.StrokeRect { x: gx, y: gy, w: gw, h: gh, r: 4.0, lw: 1.5, rgba: p.border })
+    cmds.push(.Line { x0: gx + hw, y0: gy, x1: gx + hw, y1: gy + gh, lw: 1.2, rgba: p.border, dash: 4.0 })
+    cmds.push(.Line { x0: gx, y0: gy + hh, x1: gx + gw, y1: gy + hh, lw: 1.2, rgba: p.border, dash: 4.0 })
+
+    if !q2.is_empty() { cmds.push(.Text { x: gx + 8.0, y: gy + 8.0, w: hw - 16.0, text: q2, size: 12.0, mono: false, bold: true, align: 1u8, rgba: p.muted }) }
+    if !q1.is_empty() { cmds.push(.Text { x: gx + hw + 8.0, y: gy + 8.0, w: hw - 16.0, text: q1, size: 12.0, mono: false, bold: true, align: 1u8, rgba: p.muted }) }
+    if !q3.is_empty() { cmds.push(.Text { x: gx + 8.0, y: gy + gh - 24.0, w: hw - 16.0, text: q3, size: 12.0, mono: false, bold: true, align: 1u8, rgba: p.muted }) }
+    if !q4.is_empty() { cmds.push(.Text { x: gx + hw + 8.0, y: gy + gh - 24.0, w: hw - 16.0, text: q4, size: 12.0, mono: false, bold: true, align: 1u8, rgba: p.muted }) }
+
+    // Axis labels
+    if !x_lo.is_empty() { cmds.push(.Text { x: gx, y: gy + gh + 10.0, w: hw, text: x_lo, size: 11.5, mono: false, bold: false, align: 0u8, rgba: p.muted }) }
+    if !x_hi.is_empty() { cmds.push(.Text { x: gx + hw, y: gy + gh + 10.0, w: hw, text: x_hi, size: 11.5, mono: false, bold: false, align: 2u8, rgba: p.muted }) }
+    if !y_hi.is_empty() { cmds.push(.Text { x: 6.0, y: gy + 8.0, w: left_m - 14.0, text: y_hi, size: 11.5, mono: false, bold: false, align: 2u8, rgba: p.muted }) }
+    if !y_lo.is_empty() { cmds.push(.Text { x: 6.0, y: gy + gh - 22.0, w: left_m - 14.0, text: y_lo, size: 11.5, mono: false, bold: false, align: 2u8, rgba: p.muted }) }
+
+    // Data points
+    for i in 0u64..pts.len() {
+        let pt = pts[i]
+        let px = gx + pt.x * gw
+        let py = gy + (1.0 - pt.y) * gh
+        let col = p.palette[i % 8u64]
+        cmds.push(.FillCircle { cx: px, cy: py, rx: 6.0, ry: 6.0, rgba: col })
+        cmds.push(.StrokeCircle { cx: px, cy: py, rx: 6.0, ry: 6.0, lw: 1.5, rgba: p.bg, dash: 0.0 })
+        cmds.push(.Text { x: px - 56.0, y: py + 9.0, w: 112.0, text: pt.label.clone(), size: 11.5, mono: false, bold: false, align: 1u8, rgba: p.fg })
+    }
+
+    .Some(MermaidRender { width: total_w, height: total_h, cmds })
+}
+
+// ============================================================================
+// Top-level Dispatcher (ALL 13 Mermaid Diagram Types!)
+// ============================================================================
+
+/// Render ANY supported Mermaid diagram (flowchart, graph, sequenceDiagram, classDiagram,
+/// stateDiagram/stateDiagram-v2, erDiagram, gantt, pie, mindmap, journey, gitGraph, timeline,
+/// quadrantChart) into a themed vector draw-list!
+pub fn render_mermaid_any(src: str, dark: bool) -> Option<MermaidRender> {
+    let lines = strip_mermaid_comments_and_directives(src)
+    if lines.is_empty() { return .None }
+    let head = ascii_lower_str(lines[0u64])
+
+    if head.starts_with("sequencediagram") { return render_sequence_diagram(lines, dark) }
+    if head.starts_with("classdiagram") { return render_class_diagram(lines, dark) }
+    if head.starts_with("statediagram") { return render_state_diagram(lines, dark) }
+    if head.starts_with("erdiagram") { return render_er_diagram(lines, dark) }
+    if head.starts_with("gantt") { return render_gantt_diagram(lines, dark) }
+    if head.starts_with("pie") { return render_pie_diagram(lines, dark) }
+    if head.starts_with("mindmap") { return render_mindmap_diagram(src, dark) }
+    if head.starts_with("journey") { return render_journey_diagram(lines, dark) }
+    if head.starts_with("gitgraph") { return render_gitgraph_diagram(lines, dark) }
+    if head.starts_with("timeline") { return render_timeline_diagram(lines, dark) }
+    if head.starts_with("quadrantchart") { return render_quadrant_diagram(lines, dark) }
+
+    if head.starts_with("flowchart") || head.starts_with("graph") {
+        // 1. Try Blood's built-in Sugiyama flowchart engine after preprocessing `;`, `%%{init}%%`, `style`
+        let norm = preprocess_flowchart(src)
+        let built_in: Option<mermaid.Scene> = try {
+            let diag = mermaid.parse(norm)?
+            let style = styled_mermaid_style(dark)
+            .Some(mermaid.layout(diag, style)?)
+        } catch {
+            _ => .None
+        }
+        if built_in is .Some(sc) && sc.width > 0.0f32 && sc.height > 0.0f32 {
+            return .Some(scene_to_render(sc))
+        }
+        // 2. Tolerant fallback layouter for edge-case flowchart/graph syntax (e.g. Unicode, special arrows)
+        return render_flowchart_fallback(src, dark)
+    }
+
+    .None
+}

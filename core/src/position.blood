@@ -1,0 +1,75 @@
+namespace mdcore
+
+/// Map a Preview row index to the corresponding 0-based source line in `Buffer`.
+pub fn preview_row_to_source_line(doc: Document, rows: Rows, buf: Buffer, row_ix: u64) -> u64 {
+    if rows.items.is_empty() { return 0u64 }
+    let clamped = if row_ix < rows.items.len() { row_ix } else { rows.items.len() - 1u64 }
+    let rk = rows.items[clamped]
+    let bi = rk.block_index()
+    if bi >= doc.starts.len() { return 0u64 }
+    let base_off = doc.starts[bi]
+    let off = match rk {
+        .ListItem { item, .. } => {
+            if bi < doc.children.len() && item < doc.children[bi].len() {
+                doc.children[bi][item]
+            } else {
+                base_off
+            }
+        }
+        .QuoteChild { child, .. } => {
+            if bi < doc.children.len() && child < doc.children[bi].len() {
+                doc.children[bi][child]
+            } else {
+                base_off
+            }
+        }
+        .TableRow { row, .. } => {
+            if bi < doc.children.len() && row < doc.children[bi].len() {
+                doc.children[bi][row]
+            } else {
+                base_off
+            }
+        }
+        .CodeChunk { line_start, .. } => {
+            let base_line = buf.line_at_offset(base_off)
+            let target_line = base_line + 1u64 + line_start
+            return if target_line < buf.line_count() { target_line } else { buf.line_count() - 1u64 }
+        }
+        _ => base_off,
+    }
+    buf.line_at_offset(off)
+}
+
+/// Map a 0-based Source line to the nearest Preview row index.
+pub fn source_line_to_preview_row(doc: Document, rows: Rows, buf: Buffer, line: u64) -> u64 {
+    if rows.items.is_empty() { return 0u64 }
+    let target_off = buf.line_start(line)
+    let best_row: u64 = 0u64
+    for ri in 0u64..rows.items.len() {
+        let rk = rows.items[ri]
+        let bi = rk.block_index()
+        if bi >= doc.starts.len() { break }
+        let off = match rk {
+            .ListItem { item, .. } => {
+                if bi < doc.children.len() && item < doc.children[bi].len() { doc.children[bi][item] } else { doc.starts[bi] }
+            }
+            .QuoteChild { child, .. } => {
+                if bi < doc.children.len() && child < doc.children[bi].len() { doc.children[bi][child] } else { doc.starts[bi] }
+            }
+            .TableRow { row, .. } => {
+                if bi < doc.children.len() && row < doc.children[bi].len() { doc.children[bi][row] } else { doc.starts[bi] }
+            }
+            .CodeChunk { line_start, .. } => {
+                let bl = buf.line_at_offset(doc.starts[bi])
+                buf.line_start(bl + 1u64 + line_start)
+            }
+            _ => doc.starts[bi],
+        }
+        if off <= target_off {
+            best_row = ri
+        } else {
+            break
+        }
+    }
+    best_row
+}

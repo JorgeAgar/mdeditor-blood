@@ -1,0 +1,272 @@
+namespace mdcore
+
+/// Live Preview inline display text: hides Markdown delimiters outside the caret/selection,
+/// styles revealed delimiters muted, maps CRLF/tabs/`<br>`/`\|`, and maps seamlessly between
+/// source byte offsets and displayed byte offsets (matching `mdeditor-rs`'s `inline.rs`).
+pub struct DisplayText {
+    pub display: str
+    pub spans: Vec<Span>
+    pub muted_spans: Vec<ByteRange>
+    pub hidden: Vec<ByteRange>
+    pub src_len: u64
+}
+
+/// Strict overlap: returns true only when `focus` enters strictly inside `(outer_start, outer_end)`
+/// (empty caret at outer edges keeps delimiters hidden, matching `mdeditor-rs`).
+priv fn focus_inside(outer_start: u64, outer_end: u64, focus_lo: u64, focus_hi: u64) -> bool {
+    if focus_lo == focus_hi {
+        focus_lo > outer_start && focus_lo < outer_end
+    } else {
+        focus_lo < outer_end && focus_hi > outer_start
+    }
+}
+
+priv fn merge_hidden(move raw: Vec<ByteRange>) -> Vec<ByteRange> {
+    if raw.len() <= 1u64 { return raw }
+    raw.sort_by() { a, b =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end < b.end { .Less }
+        else if a.end > b.end { .Greater }
+        else { .Equal }
+    }
+    let merged: Vec<ByteRange> = Vec.with_capacity<ByteRange>(raw.len())
+    for r in raw {
+        if r.start >= r.end { continue }
+        let n = merged.len()
+        if n > 0u64 && r.start <= merged[n - 1u64].end {
+            let prev = merged[n - 1u64]
+            let end = if r.end > prev.end { r.end } else { prev.end }
+            merged[n - 1u64] = ByteRange { start: prev.start, end }
+        } else {
+            merged.push(r)
+        }
+    }
+    merged
+}
+
+/// Check if `sb` at `pos` is `<br>`, `<br/>`, or `<br />` (case-insensitive). Returns byte length or 0.
+priv fn match_br_tag(sb: [u8], pos: u64) -> u64 {
+    let n = sb.len()
+    if pos + 4u64 > n || sb[pos] != '<' { return 0u64 }
+    let b1 = sb[pos + 1u64]
+    let b2 = sb[pos + 2u64]
+    if (b1 != 'b' && b1 != 'B') || (b2 != 'r' && b2 != 'R') { return 0u64 }
+    let j = pos + 3u64
+    while j < n && (sb[j] == ' ' || sb[j] == '\t') { j = j + 1u64 }
+    if j < n && sb[j] == '/' { j = j + 1u64 }
+    if j < n && sb[j] == '>' { return (j + 1u64) - pos }
+    0u64
+}
+
+/// Build `DisplayText` for a live-edited block/line/cell.
+/// - `reveal_focus`: pass `false` in Vim Visual mode to keep delimiters hidden.
+/// - `prefix_hide`: leading byte length (e.g., list marker) to hide when caret is past it.
+/// - `is_cell`: enables table-cell `<br>` -> `\n` and `\|` -> `|` rendering.
+pub fn build_display_text_ex(
+    src: str,
+    caret_lo: u64,
+    caret_hi: u64,
+    reveal_focus: bool,
+    prefix_hide: u64,
+    is_cell: bool,
+) -> DisplayText {
+    let sb: [u8] = src
+    let n = sb.len()
+    let espans = edit_spans(src)
+    let hidden_raw: Vec<ByteRange> = Vec.new<ByteRange>()
+    let muted_src: Vec<ByteRange> = Vec.new<ByteRange>()
+    let crlf_pos: Vec<u64> = Vec.new<u64>()
+    let br_pos: Vec<u64> = Vec.new<u64>()
+
+    // Hide optional leading list prefix (keeps bullet/checkbox in left gutter)
+    if prefix_hide > 0u64 && prefix_hide <= n && caret_lo >= prefix_hide {
+        hidden_raw.push(ByteRange { start: 0u64, end: prefix_hide })
+    }
+
+    // Heading `#` prefix dimming (muted markers when single-line heading)
+    let start0: u64 = if n >= 3u64 && sb[0u64] == 0xefu8 && sb[1u64] == 0xbbu8 && sb[2u64] == 0xbfu8 { 3u64 } else { 0u64 }
+    if !is_cell && std.bytes.find_byte(sb, start0, n, '\n') == n {
+        let hc: u64 = 0u64
+        while start0 + hc < n && hc < 6u64 && sb[start0 + hc] == '#' { hc = hc + 1u64 }
+        if hc > 0u64 && start0 + hc < n && sb[start0 + hc] == ' ' {
+            muted_src.push(ByteRange { start: start0, end: start0 + hc + 1u64 })
+        }
+    }
+
+    // CRLF mapping: hide `\n` (i+1..i+2) and substitute `\r` -> `\n` so line-end clicks land before `\r`!
+    for i in 0u64..n {
+        if sb[i] == '\r' && i + 1u64 < n && sb[i + 1u64] == '\n' {
+            hidden_raw.push(ByteRange { start: i + 1u64, end: i + 2u64 })
+            crlf_pos.push(i)
+        }
+    }
+
+    // Table cell `<br>` -> `\n` (outside code spans) and `\|` -> `|`
+    if is_cell {
+        let i: u64 = 0u64
+        while i < n {
+            let in_code = false
+            for sp in espans {
+                if sp.kind is .Code && i >= sp.start && i < sp.end { in_code = true; break }
+            }
+            if !in_code {
+                if sb[i] == '\\' && i + 1u64 < n && sb[i + 1u64] == '|' {
+                    hidden_raw.push(ByteRange { start: i, end: i + 1u64 })
+                    i = i + 2u64
+                    continue
+                }
+                let blen = match_br_tag(sb, i)
+                if blen >= 4u64 {
+                    hidden_raw.push(ByteRange { start: i + 1u64, end: i + blen })
+                    br_pos.push(i)
+                    i = i + blen
+                    continue
+                }
+            }
+            i = i + 1u64
+        }
+    }
+
+    for sp in espans {
+        let show = reveal_focus && focus_inside(sp.start, sp.end, caret_lo, caret_hi)
+        if !show {
+            if sp.open_len > 0u64 {
+                hidden_raw.push(ByteRange { start: sp.start, end: sp.start + sp.open_len })
+            }
+            if sp.close_len > 0u64 {
+                hidden_raw.push(ByteRange { start: sp.end - sp.close_len, end: sp.end })
+            }
+        } else {
+            if sp.open_len > 0u64 {
+                muted_src.push(ByteRange { start: sp.start, end: sp.start + sp.open_len })
+            }
+            if sp.close_len > 0u64 {
+                muted_src.push(ByteRange { start: sp.end - sp.close_len, end: sp.end })
+            }
+        }
+    }
+
+    let hidden = merge_hidden(move hidden_raw)
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0u64
+    let hi_ix: u64 = 0u64
+    while pos < n {
+        while hi_ix < hidden.len() && hidden[hi_ix].end <= pos { hi_ix = hi_ix + 1u64 }
+        if hi_ix < hidden.len() && pos >= hidden[hi_ix].start && pos < hidden[hi_ix].end {
+            pos = hidden[hi_ix].end
+            continue
+        }
+        let ch = sb[pos]
+        if ch == '\t' {
+            out.push_byte(' ')
+        } else if ch == '\r' && pos + 1u64 < n && sb[pos + 1u64] == '\n' {
+            out.push_byte('\n')
+        } else if is_cell && ch == '<' {
+            let is_br = false
+            for bp in br_pos { if bp == pos { is_br = true; break } }
+            out.push_byte(if is_br { '\n' } else { '<' })
+        } else {
+            out.push_byte(ch)
+        }
+        pos = pos + 1u64
+    }
+    let _ = crlf_pos
+    let display = std.bytes.Bytes.into_str(move out) ?? ""
+
+    let dt = DisplayText { display, spans: Vec.new<Span>(), muted_spans: Vec.new<ByteRange>(), hidden, src_len: n }
+    let styled: Vec<Span> = Vec.new<Span>()
+    for sp in espans {
+        let style: u8 = match sp.kind {
+            .Bold => STYLE_BOLD,
+            .Italic => STYLE_ITALIC,
+            .Strike => STYLE_STRIKE,
+            .Code => STYLE_CODE,
+            .Link => STYLE_LINK,
+            _ => 0u8,
+        }
+        if style == 0u8 { continue }
+        let ds = dt.src_to_disp(sp.start + sp.open_len)
+        let de = dt.src_to_disp(sp.end - sp.close_len)
+        if ds < de {
+            styled.push(Span { start: ds, end: de, style, link: .None })
+        }
+    }
+    let muted_disp: Vec<ByteRange> = Vec.new<ByteRange>()
+    for mr in muted_src {
+        let ds = dt.src_to_disp(mr.start)
+        let de = dt.src_to_disp(mr.end)
+        if ds < de { muted_disp.push(ByteRange { start: ds, end: de }) }
+    }
+    DisplayText {
+        display: move dt.display,
+        spans: move styled,
+        muted_spans: move muted_disp,
+        hidden: move dt.hidden,
+        src_len: n,
+    }
+}
+
+/// Standard live block DisplayText (focus reveals delimiters, no prefix hide, non-cell).
+pub fn build_display_text(src: str, caret_lo: u64, caret_hi: u64) -> DisplayText {
+    build_display_text_ex(src, caret_lo, caret_hi, true, 0u64, false)
+}
+
+/// Code block DisplayText: maps CRLF by hiding `\n` (replacing `\r` -> `\n`) and `\t` -> `' '`.
+pub fn build_code_display_text(src: str) -> DisplayText {
+    let sb: [u8] = src
+    let n = sb.len()
+    let hidden: Vec<ByteRange> = Vec.new<ByteRange>()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if sb[i] == '\r' && i + 1u64 < n && sb[i + 1u64] == '\n' {
+            hidden.push(ByteRange { start: i + 1u64, end: i + 2u64 })
+            out.push_byte('\n')
+            i = i + 2u64
+        } else if sb[i] == '\t' {
+            out.push_byte(' ')
+            i = i + 1u64
+        } else {
+            out.push_byte(sb[i])
+            i = i + 1u64
+        }
+    }
+    DisplayText {
+        display: std.bytes.Bytes.into_str(move out) ?? "",
+        spans: Vec.new<Span>(),
+        muted_spans: Vec.new<ByteRange>(),
+        hidden,
+        src_len: n,
+    }
+}
+
+/// Convert a source byte offset `[0..=src_len]` into its displayed byte offset.
+pub fn DisplayText.src_to_disp(dt: DisplayText, src_off: u64) -> u64 {
+    let clamped = if src_off > dt.src_len { dt.src_len } else { src_off }
+    let removed: u64 = 0u64
+    for h in dt.hidden {
+        if h.end <= clamped {
+            removed = removed + (h.end - h.start)
+        } else if h.start < clamped {
+            removed = removed + (clamped - h.start)
+            break
+        } else {
+            break
+        }
+    }
+    if clamped > removed { clamped - removed } else { 0u64 }
+}
+
+/// Convert a displayed byte offset back into a source byte offset.
+pub fn DisplayText.disp_to_src(dt: DisplayText, disp_off: u64) -> u64 {
+    let src = disp_off
+    for h in dt.hidden {
+        if h.start <= src {
+            src = src + (h.end - h.start)
+        } else {
+            break
+        }
+    }
+    if src > dt.src_len { dt.src_len } else { src }
+}

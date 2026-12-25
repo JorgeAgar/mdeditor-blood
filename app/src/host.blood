@@ -1,0 +1,181 @@
+namespace mdeditor
+
+pub const EV_NONE: u64 = 0u64
+pub const EV_CLOSE: u64 = 1u64
+pub const EV_RESIZE: u64 = 2u64
+pub const EV_REDRAW: u64 = 3u64
+pub const EV_MOUSE_DOWN: u64 = 4u64
+pub const EV_MOUSE_UP: u64 = 5u64
+pub const EV_MOUSE_MOVE: u64 = 6u64
+pub const EV_WHEEL: u64 = 7u64
+pub const EV_AXIS_STOP: u64 = 8u64
+pub const EV_KEY_DOWN: u64 = 9u64
+pub const EV_IPC_PATH: u64 = 10u64
+pub const EV_DROP_PATH: u64 = 11u64
+pub const EV_DIALOG_OPEN: u64 = 12u64
+pub const EV_DIALOG_SAVE: u64 = 13u64
+pub const EV_THEME_CHANGE: u64 = 14u64
+pub const EV_FOCUS: u64 = 15u64
+pub const EV_MOUSE_LEAVE: u64 = 16u64
+
+pub const MOD_SHIFT: u64 = 1u64
+pub const MOD_CTRL: u64 = 2u64
+pub const MOD_ALT: u64 = 4u64
+pub const MOD_SUPER: u64 = 8u64
+
+pub const BTN_LEFT: u64 = 1u64
+pub const BTN_MIDDLE: u64 = 2u64
+pub const BTN_RIGHT: u64 = 3u64
+
+pub const CUR_DEFAULT: u64 = 0u64
+pub const CUR_TEXT: u64 = 1u64
+pub const CUR_POINTER: u64 = 2u64
+pub const CUR_GRAB: u64 = 3u64
+pub const CUR_GRABBING: u64 = 4u64
+
+pub const SPAN_BOLD: u32 = 1u32
+pub const SPAN_ITALIC: u32 = 2u32
+pub const SPAN_STRIKE: u32 = 4u32
+pub const SPAN_UNDERLINE: u32 = 8u32
+pub const SPAN_MONO: u32 = 16u32
+pub const SPAN_SEMIBOLD: u32 = 32u32
+
+extern service HostFfi {
+    fn now_ns() -> u64 = "md_host_now_ns"
+    fn open(w: u64, h: u64, title: [u8], headless: u64) -> u64 = "md_host_open"
+    fn close(h: u64) -> () = "md_host_close"
+    fn set_title(h: u64, title: [u8]) -> () = "md_host_set_title"
+    fn set_cursor(h: u64, kind: u64) -> () = "md_host_set_cursor"
+    fn width(h: u64) -> u64 = "md_host_width"
+    fn height(h: u64) -> u64 = "md_host_height"
+    fn scale(h: u64) -> f64 = "md_host_scale"
+    fn system_dark() -> u64 = "md_host_system_dark"
+    fn open_url(url: [u8]) -> () = "md_host_open_url"
+
+    fn poll_event(h: u64, wait_ms: u64) -> u64 = "md_host_poll_event"
+    fn ev_mods(h: u64) -> u64 = "md_host_ev_mods"
+    fn ev_button(h: u64) -> u64 = "md_host_ev_button"
+    fn ev_clicks(h: u64) -> u64 = "md_host_ev_clicks"
+    fn ev_x(h: u64) -> f64 = "md_host_ev_x"
+    fn ev_y(h: u64) -> f64 = "md_host_ev_y"
+    fn ev_dx(h: u64) -> f64 = "md_host_ev_dx"
+    fn ev_dy(h: u64) -> f64 = "md_host_ev_dy"
+    fn ev_precise(h: u64) -> u64 = "md_host_ev_precise"
+    fn ev_key(h: u64, mut dst: [u8]) -> u64 = "md_host_ev_key"
+    fn ev_text(h: u64, mut dst: [u8]) -> u64 = "md_host_ev_text"
+
+    fn begin_frame(h: u64, bg_rgba: u32) -> u64 = "md_host_begin_frame"
+    fn end_frame(h: u64) -> () = "md_host_end_frame"
+    fn save_png(h: u64, path: [u8]) -> u64 = "md_host_save_png"
+    fn clip_push(h: u64, x: f64, y: f64, w: f64, hp: f64) -> () = "md_host_clip_push"
+    fn clip_pop(h: u64) -> () = "md_host_clip_pop"
+    fn fill_rect(h: u64, x: f64, y: f64, w: f64, hp: f64, r: f64, rgba: u32) -> () = "md_host_fill_rect"
+    fn stroke_rect(h: u64, x: f64, y: f64, w: f64, hp: f64, r: f64, lw: f64, rgba: u32) -> () = "md_host_stroke_rect"
+    fn draw_line(h: u64, x0: f64, y0: f64, x1: f64, y1: f64, lw: f64, rgba: u32, dash: f64) -> () = "md_host_draw_line"
+    fn draw_quad_bezier(h: u64, x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64, lw: f64, rgba: u32, dash: f64) -> () = "md_host_draw_quad_bezier"
+    fn draw_arc(h: u64, cx: f64, cy: f64, rad: f64, a0: f64, a1: f64, lw: f64, rgba: u32) -> () = "md_host_draw_arc"
+    fn fill_tri(h: u64, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, rgba: u32) -> () = "md_host_fill_tri"
+    fn fill_circle(h: u64, cx: f64, cy: f64, rx: f64, ry: f64, rgba: u32) -> () = "md_host_fill_circle"
+    fn stroke_circle(h: u64, cx: f64, cy: f64, rx: f64, ry: f64, lw: f64, rgba: u32, dash: f64) -> () = "md_host_stroke_circle"
+    fn fill_wedge(h: u64, cx: f64, cy: f64, rad: f64, a0: f64, a1: f64, rgba: u32) -> () = "md_host_fill_wedge"
+
+    fn image_upload(h: u64, id: u64, rgba: [u8], w: u64, hp: u64) -> u64 = "md_host_image_upload"
+    fn image_draw(h: u64, id: u64, x: f64, y: f64, w: f64, hp: f64) -> () = "md_host_image_draw"
+    fn image_free(h: u64, id: u64) -> () = "md_host_image_free"
+
+    fn set_fonts(h: u64, ui: [u8], mono: [u8]) -> () = "md_host_set_fonts"
+    fn text_measure(h: u64, text: [u8], spans: [u8], max_w: f64, font_size: f64, is_mono: u64, align: u64) -> () = "md_host_text_measure"
+    fn text_last_w(h: u64) -> f64 = "md_host_text_last_w"
+    fn text_last_h(h: u64) -> f64 = "md_host_text_last_h"
+    fn text_draw(h: u64, x: f64, y: f64, text: [u8], spans: [u8], max_w: f64, font_size: f64, is_mono: u64, align: u64, base_rgba: u32) -> f64 = "md_host_text_draw"
+    fn text_hit(h: u64, text: [u8], spans: [u8], max_w: f64, font_size: f64, is_mono: u64, align: u64, rel_x: f64, rel_y: f64) -> u64 = "md_host_text_hit"
+    fn text_caret(h: u64, text: [u8], spans: [u8], max_w: f64, font_size: f64, is_mono: u64, align: u64, byte_off: u64) -> () = "md_host_text_caret"
+    fn caret_x(h: u64) -> f64 = "md_host_caret_x"
+    fn caret_y(h: u64) -> f64 = "md_host_caret_y"
+    fn caret_h(h: u64) -> f64 = "md_host_caret_h"
+    fn draw_glyph_text(h: u64, x: f64, y: f64, text: [u8], font_size: f64, is_mono: u64, rgba: u32) -> () = "md_host_draw_glyph_text"
+
+    fn clipboard_set(h: u64, text: [u8], primary: u64) -> () = "md_host_clipboard_set"
+    fn clipboard_get(h: u64, primary: u64, mut dst: [u8]) -> u64 = "md_host_clipboard_get"
+
+    fn get_uid() -> u64 = "md_host_get_uid"
+    fn ipc_try_send(dir: [u8], msg: [u8]) -> u64 = "md_host_ipc_try_send"
+    fn ipc_bind(dir: [u8]) -> u64 = "md_host_ipc_bind"
+    fn ipc_attach(h: u64, ipc: u64) -> () = "md_host_ipc_attach"
+    fn ipc_close(ipc: u64) -> () = "md_host_ipc_close"
+
+    fn dialog_open(h: u64, start_dir: [u8]) -> () = "md_host_dialog_open"
+    fn dialog_save(h: u64, start_dir: [u8], default_name: [u8]) -> () = "md_host_dialog_save"
+    fn fetch_url_async(h: u64, url: [u8]) -> u64 = "md_host_fetch_url_async"
+    fn fetch_poll(h: u64, url: [u8], mut dst: [u8]) -> u64 = "md_host_fetch_poll"
+    fn list_fonts(mut dst: [u8]) -> u64 = "md_host_list_fonts"
+    fn file_stat(path: [u8], mut out_info: [u64]) -> u64 = "md_host_file_stat"
+    fn atomic_write(path: [u8], data: [u8], no_clobber: u64) -> u64 = "md_host_atomic_write"
+    fn realpath(path: [u8], mut dst: [u8]) -> u64 = "md_host_realpath"
+}
+
+pub fn push_span_rec(mut buf: std.bytes.Bytes, start: u64, end: u64, fg_rgba: u32, bg_rgba: u32, flags: u32) {
+    buf.push_u32_le(start.to_u32())
+    buf.push_u32_le(end.to_u32())
+    buf.push_u32_le(fg_rgba)
+    buf.push_u32_le(bg_rgba)
+    buf.push_u32_le(flags)
+    buf.push_u32_le(0u32)
+}
+
+pub fn host_ev_key_str(h: u64) -> str needs { HostFfi } {
+    let b = std.bytes.Bytes.zeroed(64u64)
+    let n = HostFfi.ev_key(h, mut b.slice_mut(0u64, 64u64))
+    std.text.from_utf8_lossy(b.view_of()[0u64..n])
+}
+
+pub fn host_ev_text_str(h: u64) -> str needs { HostFfi } {
+    let b = std.bytes.Bytes.zeroed(4096u64)
+    let n = HostFfi.ev_text(h, mut b.slice_mut(0u64, 4096u64))
+    std.text.from_utf8_lossy(b.view_of()[0u64..n])
+}
+
+pub fn host_clipboard_get_str(h: u64, primary: bool) -> str needs { HostFfi } {
+    let b = std.bytes.Bytes.zeroed(65536u64)
+    let n = HostFfi.clipboard_get(h, if primary { 1u64 } else { 0u64 }, mut b.slice_mut(0u64, 65536u64))
+    std.text.from_utf8_lossy(b.view_of()[0u64..n])
+}
+
+pub fn host_list_fonts_vec() -> Vec<str> needs { HostFfi } {
+    let b = std.bytes.Bytes.zeroed(65536u64)
+    let n = HostFfi.list_fonts(mut b.slice_mut(0u64, 65536u64))
+    let raw = std.text.from_utf8_lossy(b.view_of()[0u64..n])
+    let out: Vec<str> = Vec.new<str>()
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.is_empty() { out.push(move t) }
+    }
+    out
+}
+
+pub fn host_realpath_str(path: str) -> str needs { HostFfi } {
+    let b = std.bytes.Bytes.zeroed(4096u64)
+    let n = HostFfi.realpath(path, mut b.slice_mut(0u64, 4096u64))
+    if n > 0u64 {
+        std.text.from_utf8_lossy(b.view_of()[0u64..n])
+    } else {
+        path.clone()
+    }
+}
+
+pub struct FileStatInfo {
+    pub exists: bool
+    pub is_dir: bool
+    pub mtime_ns: u64
+    pub size: u64
+}
+
+pub fn host_stat(path: str) -> FileStatInfo needs { HostFfi } {
+    let info: [u64; 3] = [0u64, 0u64, 0u64]
+    let ok = HostFfi.file_stat(path, mut info)
+    if ok == 0u64 {
+        FileStatInfo { exists: false, is_dir: false, mtime_ns: 0u64, size: 0u64 }
+    } else {
+        FileStatInfo { exists: true, is_dir: info[0u64] == 2u64, mtime_ns: info[1u64], size: info[2u64] }
+    }
+}

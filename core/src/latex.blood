@@ -1,0 +1,674 @@
+namespace mdcore
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Hash, Show)
+pub struct MathText {
+    pub text: str
+    pub italic: Vec<ByteRange>
+}
+
+priv enum LTok {
+    Cmd(str)
+    Ch(u32)
+    Open
+    Close
+    Sup
+    Sub
+    Amp
+}
+
+priv fn is_ws_cp(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32
+}
+
+priv fn is_ascii_alpha_cp(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+}
+
+priv fn push_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        b.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn cp_to_str(cp: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    push_cp(mut b, cp)
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+priv fn lex_latex(s: str) -> Vec<LTok> {
+    let out: Vec<LTok> = Vec.new<LTok>()
+    let cps: Vec<u32> = Vec.new<u32>()
+    for c in s.chars() { cps.push(c + 0u32) }
+    let n = cps.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = cps[i]
+        i = i + 1u64
+        if c == 92u32 {
+            // backslash
+            if i < n && is_ascii_alpha_cp(cps[i]) {
+                let nb = std.bytes.Bytes.with_capacity(16u64)
+                while i < n && is_ascii_alpha_cp(cps[i]) {
+                    nb.push_byte(cps[i].to_u8())
+                    i = i + 1u64
+                }
+                if i < n && cps[i] == 42u32 { i = i + 1u64 }
+                let name = std.bytes.Bytes.into_str(move nb) ?? ""
+                out.push(.Cmd(move name))
+            } else if i < n && is_ws_cp(cps[i]) {
+                i = i + 1u64
+                out.push(.Cmd(" "))
+            } else if i < n {
+                let nc = cps[i]
+                i = i + 1u64
+                out.push(.Cmd(cp_to_str(nc)))
+            }
+        } else if c == 123u32 {
+            out.push(.Open)
+        } else if c == 125u32 {
+            out.push(.Close)
+        } else if c == 94u32 {
+            out.push(.Sup)
+        } else if c == 95u32 {
+            out.push(.Sub)
+        } else if c == 38u32 {
+            out.push(.Amp)
+        } else if c == 37u32 {
+            while i < n && cps[i] != 10u32 { i = i + 1u64 }
+            if i < n { i = i + 1u64 }
+        } else {
+            out.push(.Ch(c))
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum LClass { Start, Ord, Bin, Rel, Punct }
+
+priv struct LWriter {
+    buf: std.bytes.Bytes
+    italic: Vec<ByteRange>
+    script: bool
+    upright: bool
+    last: Option<LClass>
+}
+
+priv fn lw_new(script: bool, upright: bool) -> LWriter {
+    LWriter {
+        buf: std.bytes.Bytes.with_capacity(32u64),
+        italic: Vec.new<ByteRange>(),
+        script,
+        upright,
+        last: .None,
+    }
+}
+
+priv fn lw_ends_space(w: LWriter) -> bool {
+    let v = w.buf.view_of()
+    v.len() > 0u64 && v[v.len() - 1u64] == ' '
+}
+
+priv fn lw_ord(mut w: LWriter, s: str, italic: bool) {
+    let start = w.buf.len()
+    w.buf.push_str(s)
+    let end = w.buf.len()
+    if italic && !w.upright && start < end {
+        let n = w.italic.len()
+        if n > 0u64 && w.italic[n - 1u64].end == start {
+            w.italic[n - 1u64] = ByteRange { start: w.italic[n - 1u64].start, end }
+        } else {
+            w.italic.push(ByteRange { start, end })
+        }
+    }
+    w.last = .Some(.Ord)
+}
+
+priv fn lw_sym(mut w: LWriter, s: str, cls: LClass) {
+    let prev = w.last ?? .Start
+    match cls {
+        .Bin => {
+            if prev == .Ord && !w.script {
+                w.buf.push_byte(' ')
+                w.buf.push_str(s)
+                w.buf.push_byte(' ')
+                w.last = .Some(.Bin)
+            } else {
+                w.buf.push_str(s)
+                w.last = .Some(.Start)
+            }
+        }
+        .Rel => {
+            if !w.script {
+                if !lw_ends_space(w) && w.buf.len() > 0u64 { w.buf.push_byte(' ') }
+                w.buf.push_str(s)
+                w.buf.push_byte(' ')
+            } else {
+                w.buf.push_str(s)
+            }
+            w.last = .Some(.Rel)
+        }
+        .Punct => {
+            w.buf.push_str(s)
+            if !w.script { w.buf.push_str("\u{2009}") }
+            w.last = .Some(.Punct)
+        }
+        _ => {
+            w.buf.push_str(s)
+            w.last = .Some(cls)
+        }
+    }
+}
+
+priv fn lw_append(mut w: LWriter, move other: LWriter) {
+    let base = w.buf.len()
+    w.buf.push_bytes(other.buf.view_of())
+    for r in other.italic {
+        w.italic.push(ByteRange { start: r.start + base, end: r.end + base })
+    }
+    if other.last.is_some() {
+        w.last = .Some(.Ord)
+    }
+}
+
+priv fn to_sup_char(c: u32) -> Option<str> {
+    match c {
+        48u32 => .Some("⁰"), 49u32 => .Some("¹"), 50u32 => .Some("²"), 51u32 => .Some("³"),
+        52u32 => .Some("⁴"), 53u32 => .Some("⁵"), 54u32 => .Some("⁶"), 55u32 => .Some("⁷"),
+        56u32 => .Some("⁸"), 57u32 => .Some("⁹"), 43u32 => .Some("⁺"), 45u32 => .Some("⁻"),
+        0x2212u32 => .Some("⁻"), 61u32 => .Some("⁼"), 40u32 => .Some("⁽"), 41u32 => .Some("⁾"),
+        110u32 => .Some("ⁿ"), 105u32 => .Some("ⁱ"), 97u32 => .Some("ᵃ"), 98u32 => .Some("ᵇ"),
+        99u32 => .Some("ᶜ"), 100u32 => .Some("ᵈ"), 101u32 => .Some("ᵉ"), 102u32 => .Some("ᶠ"),
+        103u32 => .Some("ᵍ"), 104u32 => .Some("ʰ"), 106u32 => .Some("ʲ"), 107u32 => .Some("ᵏ"),
+        108u32 => .Some("ˡ"), 109u32 => .Some("ᵐ"), 111u32 => .Some("ᵒ"), 112u32 => .Some("ᵖ"),
+        114u32 => .Some("ʳ"), 115u32 => .Some("ˢ"), 116u32 => .Some("ᵗ"), 117u32 => .Some("ᵘ"),
+        118u32 => .Some("ᵛ"), 119u32 => .Some("ʷ"), 120u32 => .Some("ˣ"), 121u32 => .Some("ʸ"),
+        122u32 => .Some("ᶻ"), 84u32 => .Some("ᵀ"), 42u32 => .Some("∗"),
+        _ => .None,
+    }
+}
+
+priv fn to_sub_char(c: u32) -> Option<str> {
+    match c {
+        48u32 => .Some("₀"), 49u32 => .Some("₁"), 50u32 => .Some("₂"), 51u32 => .Some("₃"),
+        52u32 => .Some("₄"), 53u32 => .Some("₅"), 54u32 => .Some("₆"), 55u32 => .Some("₇"),
+        56u32 => .Some("₈"), 57u32 => .Some("₉"), 43u32 => .Some("₊"), 45u32 => .Some("₋"),
+        0x2212u32 => .Some("₋"), 61u32 => .Some("₌"), 40u32 => .Some("₍"), 41u32 => .Some("₎"),
+        97u32 => .Some("ₐ"), 101u32 => .Some("ₑ"), 104u32 => .Some("ₕ"), 105u32 => .Some("ᵢ"),
+        106u32 => .Some("ⱼ"), 107u32 => .Some("ₖ"), 108u32 => .Some("ₗ"), 109u32 => .Some("ₘ"),
+        110u32 => .Some("ₙ"), 111u32 => .Some("ₒ"), 112u32 => .Some("ₚ"), 114u32 => .Some("ᵣ"),
+        115u32 => .Some("ₛ"), 116u32 => .Some("ₜ"), 117u32 => .Some("ᵤ"), 118u32 => .Some("ᵥ"),
+        120u32 => .Some("ₓ"),
+        _ => .None,
+    }
+}
+
+priv fn to_script(s: str, sup: bool) -> Option<str> {
+    if s.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len() * 3u64)
+    for c in s.chars() {
+        let mapped = if sup { to_sup_char(c) } else { to_sub_char(c) }
+        if mapped is .Some(m) {
+            out.push_str(m)
+        } else {
+            return .None
+        }
+    }
+    .Some(std.bytes.Bytes.into_str(move out) ?? "")
+}
+
+priv fn latex_symbol(name: str) -> Option<(str, u8)> {
+    // kind: 0=Ord, 1=Var, 2=Bin, 3=Rel, 4=Open
+    match name {
+        // Lowercase Greek (Var)
+        "alpha" => .Some(("α", 1u8)), "beta" => .Some(("β", 1u8)), "gamma" => .Some(("γ", 1u8)),
+        "delta" => .Some(("δ", 1u8)), "epsilon" => .Some(("ϵ", 1u8)), "varepsilon" => .Some(("ε", 1u8)),
+        "zeta" => .Some(("ζ", 1u8)), "eta" => .Some(("η", 1u8)), "theta" => .Some(("θ", 1u8)),
+        "vartheta" => .Some(("ϑ", 1u8)), "iota" => .Some(("ι", 1u8)), "kappa" => .Some(("κ", 1u8)),
+        "lambda" => .Some(("λ", 1u8)), "mu" => .Some(("μ", 1u8)), "nu" => .Some(("ν", 1u8)),
+        "xi" => .Some(("ξ", 1u8)), "pi" => .Some(("π", 1u8)), "varpi" => .Some(("ϖ", 1u8)),
+        "rho" => .Some(("ρ", 1u8)), "varrho" => .Some(("ϱ", 1u8)), "sigma" => .Some(("σ", 1u8)),
+        "varsigma" => .Some(("ς", 1u8)), "tau" => .Some(("τ", 1u8)), "upsilon" => .Some(("υ", 1u8)),
+        "phi" => .Some(("ϕ", 1u8)), "varphi" => .Some(("φ", 1u8)), "chi" => .Some(("χ", 1u8)),
+        "psi" => .Some(("ψ", 1u8)), "omega" => .Some(("ω", 1u8)),
+        // Uppercase Greek (Ord)
+        "Gamma" => .Some(("Γ", 0u8)), "Delta" => .Some(("Δ", 0u8)), "Theta" => .Some(("Θ", 0u8)),
+        "Lambda" => .Some(("Λ", 0u8)), "Xi" => .Some(("Ξ", 0u8)), "Pi" => .Some(("Π", 0u8)),
+        "Sigma" => .Some(("Σ", 0u8)), "Upsilon" => .Some(("Υ", 0u8)), "Phi" => .Some(("Φ", 0u8)),
+        "Psi" => .Some(("Ψ", 0u8)), "Omega" => .Some(("Ω", 0u8)),
+        // Misc symbols
+        "infty" => .Some(("∞", 0u8)), "partial" => .Some(("∂", 0u8)), "nabla" => .Some(("∇", 0u8)),
+        "emptyset" | "varnothing" => .Some(("∅", 0u8)), "forall" => .Some(("∀", 0u8)),
+        "exists" => .Some(("∃", 0u8)), "nexists" => .Some(("∄", 0u8)), "neg" | "lnot" => .Some(("¬", 0u8)),
+        "aleph" => .Some(("ℵ", 0u8)), "hbar" => .Some(("ℏ", 0u8)), "ell" => .Some(("ℓ", 0u8)),
+        "Re" => .Some(("ℜ", 0u8)), "Im" => .Some(("ℑ", 0u8)), "wp" => .Some(("℘", 0u8)),
+        "angle" => .Some(("∠", 0u8)), "triangle" => .Some(("△", 0u8)), "square" => .Some(("□", 0u8)),
+        "dots" | "ldots" => .Some(("…", 0u8)), "cdots" => .Some(("⋯", 0u8)),
+        "vdots" => .Some(("⋮", 0u8)), "ddots" => .Some(("⋱", 0u8)), "prime" => .Some(("′", 0u8)),
+        "degree" => .Some(("°", 0u8)), "checkmark" => .Some(("✓", 0u8)),
+        // Big operators
+        "sum" => .Some(("∑", 0u8)), "prod" => .Some(("∏", 0u8)), "coprod" => .Some(("∐", 0u8)),
+        "int" => .Some(("∫", 0u8)), "iint" => .Some(("∬", 0u8)), "iiint" => .Some(("∭", 0u8)),
+        "oint" => .Some(("∮", 0u8)), "bigcup" => .Some(("⋃", 0u8)), "bigcap" => .Some(("⋂", 0u8)),
+        "bigoplus" => .Some(("⨁", 0u8)), "bigotimes" => .Some(("⨂", 0u8)),
+        "bigvee" => .Some(("⋁", 0u8)), "bigwedge" => .Some(("⋀", 0u8)),
+        // Binary operators
+        "pm" => .Some(("±", 2u8)), "mp" => .Some(("∓", 2u8)), "times" => .Some(("×", 2u8)),
+        "div" => .Some(("÷", 2u8)), "cdot" => .Some(("⋅", 2u8)), "ast" => .Some(("∗", 2u8)),
+        "star" => .Some(("⋆", 2u8)), "circ" => .Some(("∘", 2u8)), "bullet" => .Some(("∙", 2u8)),
+        "oplus" => .Some(("⊕", 2u8)), "ominus" => .Some(("⊖", 2u8)), "otimes" => .Some(("⊗", 2u8)),
+        "cup" => .Some(("∪", 2u8)), "cap" => .Some(("∩", 2u8)), "setminus" => .Some(("∖", 2u8)),
+        "wedge" | "land" => .Some(("∧", 2u8)), "vee" | "lor" => .Some(("∨", 2u8)),
+        "dagger" => .Some(("†", 2u8)), "ddagger" => .Some(("‡", 2u8)),
+        // Relations
+        "le" | "leq" => .Some(("≤", 3u8)), "ge" | "geq" => .Some(("≥", 3u8)),
+        "ne" | "neq" => .Some(("≠", 3u8)), "approx" => .Some(("≈", 3u8)),
+        "equiv" => .Some(("≡", 3u8)), "sim" => .Some(("∼", 3u8)), "simeq" => .Some(("≃", 3u8)),
+        "cong" => .Some(("≅", 3u8)), "propto" => .Some(("∝", 3u8)), "ll" => .Some(("≪", 3u8)),
+        "gg" => .Some(("≫", 3u8)), "in" => .Some(("∈", 3u8)), "notin" => .Some(("∉", 3u8)),
+        "ni" => .Some(("∋", 3u8)), "subset" => .Some(("⊂", 3u8)), "supset" => .Some(("⊃", 3u8)),
+        "subseteq" => .Some(("⊆", 3u8)), "supseteq" => .Some(("⊇", 3u8)),
+        "perp" => .Some(("⊥", 3u8)), "parallel" => .Some(("∥", 3u8)), "mid" => .Some(("∣", 3u8)),
+        "vdash" => .Some(("⊢", 3u8)), "models" => .Some(("⊨", 3u8)), "colon" => .Some((":", 3u8)),
+        "to" | "rightarrow" => .Some(("→", 3u8)), "leftarrow" | "gets" => .Some(("←", 3u8)),
+        "leftrightarrow" => .Some(("↔", 3u8)), "Rightarrow" | "implies" => .Some(("⇒", 3u8)),
+        "Leftarrow" => .Some(("⇐", 3u8)), "Leftrightarrow" | "iff" => .Some(("⇔", 3u8)),
+        "mapsto" => .Some(("↦", 3u8)), "uparrow" => .Some(("↑", 3u8)), "downarrow" => .Some(("↓", 3u8)),
+        "longrightarrow" => .Some(("⟶", 3u8)), "longleftarrow" => .Some(("⟵", 3u8)),
+        // Delimiters
+        "{" | "lbrace" => .Some(("{", 4u8)), "}" | "rbrace" => .Some(("}", 0u8)),
+        "langle" => .Some(("⟨", 4u8)), "rangle" => .Some(("⟩", 0u8)),
+        "lfloor" => .Some(("⌊", 4u8)), "rfloor" => .Some(("⌋", 0u8)),
+        "lceil" => .Some(("⌈", 4u8)), "rceil" => .Some(("⌉", 0u8)),
+        "|" | "Vert" => .Some(("‖", 0u8)), "vert" => .Some(("|", 0u8)),
+        "%" => .Some(("%", 0u8)), "&" => .Some(("&", 0u8)), "$" => .Some(("$", 0u8)),
+        "#" => .Some(("#", 0u8)), "_" => .Some(("_", 0u8)),
+        _ => .None,
+    }
+}
+
+priv fn is_math_fn(name: str) -> bool {
+    match name {
+        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan"
+        | "sinh" | "cosh" | "tanh" | "coth" | "exp" | "log" | "ln" | "lg" | "lim"
+        | "limsup" | "liminf" | "sup" | "inf" | "max" | "min" | "arg" | "deg" | "det"
+        | "dim" | "gcd" | "hom" | "ker" | "Pr" | "mod" | "bmod" | "pmod" => true,
+        _ => false,
+    }
+}
+
+priv fn map_mathbb(c: u32) -> str {
+    match c {
+        67u32 => "ℂ", 72u32 => "ℍ", 78u32 => "ℕ", 80u32 => "ℙ", 81u32 => "ℚ", 82u32 => "ℝ", 90u32 => "ℤ",
+        _ => {
+            if c >= 65u32 && c <= 90u32 { cp_to_str(0x1d538u32 + (c - 65u32)) }
+            else if c >= 97u32 && c <= 122u32 { cp_to_str(0x1d552u32 + (c - 97u32)) }
+            else { cp_to_str(c) }
+        }
+    }
+}
+
+priv fn accent_mark(name: str) -> Option<str> {
+    match name {
+        "hat" | "widehat" => .Some("\u{0302}"),
+        "bar" | "overline" => .Some("\u{0304}"),
+        "tilde" | "widetilde" => .Some("\u{0303}"),
+        "vec" => .Some("\u{20d7}"),
+        "dot" => .Some("\u{0307}"),
+        "ddot" => .Some("\u{0308}"),
+        "acute" => .Some("\u{0301}"),
+        "grave" => .Some("\u{0300}"),
+        "check" => .Some("\u{030c}"),
+        "breve" => .Some("\u{0306}"),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LStop { Eof, Close, Bracket, End }
+
+priv struct LParser {
+    toks: Vec<LTok>
+    i: u64
+}
+
+priv fn lp_skip_ws(mut p: LParser) {
+    while p.i < p.toks.len() {
+        if p.toks[p.i] is .Ch(c) && is_ws_cp(c) {
+            p.i = p.i + 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn lp_raw_arg(mut p: LParser) -> str {
+    lp_skip_ws(mut p)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    if p.i >= p.toks.len() { return "" }
+    if !(p.toks[p.i] is .Open) {
+        if p.toks[p.i] is .Ch(c) {
+            push_cp(mut out, c)
+        }
+        p.i = p.i + 1u64
+        return std.bytes.Bytes.into_str(move out) ?? ""
+    }
+    p.i = p.i + 1u64
+    let depth: u64 = 0u64
+    while p.i < p.toks.len() {
+        let idx = p.i
+        p.i = p.i + 1u64
+        match p.toks[idx] {
+            .Open => depth = depth + 1u64,
+            .Close => {
+                if depth == 0u64 { break }
+                depth = depth - 1u64
+            }
+            .Ch(c) => {
+                if is_ws_cp(c) {
+                    let v = out.view_of()
+                    if v.len() == 0u64 || v[v.len() - 1u64] != ' ' { out.push_byte(' ') }
+                } else {
+                    push_cp(mut out, c)
+                }
+            }
+            .Cmd(name) => {
+                if latex_symbol(name) is .Some(pair) {
+                    out.push_str(pair.0)
+                } else if name.len() == 1u64 {
+                    out.push_str(name)
+                }
+            }
+            .Sup => out.push_byte('^'),
+            .Sub => out.push_byte('_'),
+            .Amp => out.push_byte('&'),
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn lp_arg(mut p: LParser, script: bool, upright: bool) -> LWriter {
+    let out = lw_new(script, upright)
+    lp_skip_ws(mut p)
+    if p.i >= p.toks.len() { return out }
+    if p.toks[p.i] is .Open {
+        p.i = p.i + 1u64
+        lp_seq(mut p, mut out, .Close)
+    } else {
+        lp_item(mut p, mut out)
+    }
+    out
+}
+
+priv fn lw_wrap(mut w: LWriter, move g: LWriter) {
+    let s = g.buf.to_str() ?? ""
+    let t = s.trim()
+    let chars: u64 = 0u64
+    let has_op = false
+    for c in t.chars() {
+        chars = chars + 1u64
+        if is_ws_cp(c) || c == 43u32 || c == 0x2212u32 || c == 47u32 || c == 61u32 || c == 44u32 {
+            has_op = true
+        }
+    }
+    if chars <= 1u64 || !has_op {
+        lw_append(mut w, move g)
+    } else {
+        w.buf.push_byte('(')
+        lw_append(mut w, move g)
+        w.buf.push_byte(')')
+        w.last = .Some(.Ord)
+    }
+}
+
+priv fn lw_script(mut w: LWriter, move arg: LWriter, sup: bool) {
+    let s = arg.buf.to_str() ?? ""
+    if s.is_empty() { return }
+    if to_script(s, sup) is .Some(mapped) {
+        w.buf.push_str(mapped)
+        w.last = .Some(.Ord)
+        return
+    }
+    w.buf.push_byte(if sup { '^' } else { '_' })
+    let cnt: u64 = 0u64
+    for _ in s.chars() { cnt = cnt + 1u64 }
+    if cnt > 1u64 { w.buf.push_byte('(') }
+    lw_append(mut w, move arg)
+    if cnt > 1u64 { w.buf.push_byte(')') }
+    w.last = .Some(.Ord)
+}
+
+priv fn lp_seq(mut p: LParser, mut w: LWriter, stop: LStop) {
+    while p.i < p.toks.len() {
+        match p.toks[p.i] {
+            .Close => {
+                p.i = p.i + 1u64
+                if stop == .Close { return }
+                continue
+            }
+            .Ch(93u32) if stop == .Bracket => {
+                p.i = p.i + 1u64
+                return
+            }
+            .Cmd(name) if stop == .End && name == "end" => return,
+            _ => (),
+        }
+        lp_item(mut p, mut w)
+    }
+}
+
+priv fn lp_item(mut p: LParser, mut w: LWriter) {
+    if p.i >= p.toks.len() { return }
+    let idx = p.i
+    p.i = p.i + 1u64
+    match p.toks[idx] {
+        .Open => {
+            let g = lw_new(w.script, w.upright)
+            lp_seq(mut p, mut g, .Close)
+            lw_append(mut w, move g)
+        }
+        .Close => (),
+        .Amp => w.buf.push_str("  "),
+        .Sup => {
+            let g = lp_arg(mut p, true, w.upright)
+            lw_script(mut w, move g, true)
+        }
+        .Sub => {
+            let g = lp_arg(mut p, true, w.upright)
+            lw_script(mut w, move g, false)
+        }
+        .Ch(c) => {
+            if is_ws_cp(c) { return }
+            if c == 39u32 {
+                let n: u64 = 1u64
+                while p.i < p.toks.len() && p.toks[p.i] is .Ch(39u32) {
+                    p.i = p.i + 1u64
+                    n = n + 1u64
+                }
+                let k: u64 = 0u64
+                while k < n { lw_ord(mut w, "′", false); k = k + 1u64 }
+            } else if c == 126u32 {
+                w.buf.push_str("\u{00a0}")
+            } else if c == 45u32 {
+                lw_sym(mut w, "−", .Bin)
+            } else if c == 43u32 {
+                lw_sym(mut w, "+", .Bin)
+            } else if c == 42u32 {
+                lw_sym(mut w, "∗", .Bin)
+            } else if c == 61u32 || c == 60u32 || c == 62u32 || c == 58u32 {
+                lw_sym(mut w, cp_to_str(c), .Rel)
+            } else if c == 44u32 || c == 59u32 {
+                lw_sym(mut w, cp_to_str(c), .Punct)
+            } else if c == 40u32 || c == 91u32 {
+                push_cp(mut w.buf, c)
+                w.last = .Some(.Start)
+            } else if is_ascii_alpha_cp(c) {
+                lw_ord(mut w, cp_to_str(c), true)
+            } else {
+                lw_ord(mut w, cp_to_str(c), false)
+            }
+        }
+        .Cmd(raw_name) => {
+            let name = raw_name.clone()
+            if latex_symbol(name) is .Some(pair) {
+                match pair.1 {
+                    0u8 => lw_ord(mut w, pair.0, false),
+                    1u8 => lw_ord(mut w, pair.0, true),
+                    2u8 => lw_sym(mut w, pair.0, .Bin),
+                    3u8 => lw_sym(mut w, pair.0, .Rel),
+                    _ => { w.buf.push_str(pair.0); w.last = .Some(.Start) }
+                }
+                return
+            }
+            if is_math_fn(name) {
+                lw_ord(mut w, name, false)
+                return
+            }
+            match name {
+                "," | "thinspace" => w.buf.push_str("\u{2009}"),
+                ":" | ">" | "medspace" | ";" | "thickspace" | " " => w.buf.push_byte(' '),
+                "quad" => w.buf.push_str("\u{2003}"),
+                "qquad" => w.buf.push_str("\u{2003}\u{2003}"),
+                "!" | "negthinspace" => (),
+                "\\" | "newline" | "cr" => w.buf.push_str("; "),
+                "left" | "right" | "middle" => {
+                    lp_skip_ws(mut p)
+                    if p.i < p.toks.len() && p.toks[p.i] is .Ch(46u32) { p.i = p.i + 1u64 }
+                }
+                "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "Bigl" | "Bigr"
+                | "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle"
+                | "limits" | "nolimits" | "nonumber" | "notag" => (),
+                "frac" | "dfrac" | "tfrac" | "cfrac" => {
+                    let a = lp_arg(mut p, w.script, w.upright)
+                    let b = lp_arg(mut p, w.script, w.upright)
+                    let sa = a.buf.to_str() ?? ""
+                    let sb = b.buf.to_str() ?? ""
+                    if sa == "1" && sb == "2" { lw_ord(mut w, "½", false) }
+                    else if sa == "1" && sb == "3" { lw_ord(mut w, "⅓", false) }
+                    else if sa == "2" && sb == "3" { lw_ord(mut w, "⅔", false) }
+                    else if sa == "1" && sb == "4" { lw_ord(mut w, "¼", false) }
+                    else if sa == "3" && sb == "4" { lw_ord(mut w, "¾", false) }
+                    else {
+                        lw_wrap(mut w, move a)
+                        w.buf.push_byte('/')
+                        lw_wrap(mut w, move b)
+                        w.last = .Some(.Ord)
+                    }
+                }
+                "sqrt" => {
+                    lp_skip_ws(mut p)
+                    let root = "√"
+                    if p.i < p.toks.len() && p.toks[p.i] is .Ch(91u32) {
+                        p.i = p.i + 1u64
+                        let opt = lw_new(true, w.upright)
+                        lp_seq(mut p, mut opt, .Bracket)
+                        let os = (opt.buf.to_str() ?? "").trim()
+                        if os == "3" { root = "∛" }
+                        else if os == "4" { root = "∜" }
+                        else if to_script(os, true) is .Some(sup) { root = "${sup}√" }
+                    }
+                    let a = lp_arg(mut p, w.script, w.upright)
+                    lw_ord(mut w, root, false)
+                    lw_wrap(mut w, move a)
+                }
+                "text" | "textrm" | "textnormal" | "textup" | "mbox" | "hbox" | "textsf" | "texttt" | "textbf" => {
+                    let s = lp_raw_arg(mut p)
+                    lw_ord(mut w, s, false)
+                }
+                "textit" | "emph" => {
+                    let s = lp_raw_arg(mut p)
+                    lw_ord(mut w, s, true)
+                }
+                "mathrm" | "mathbf" | "mathsf" | "mathtt" | "operatorname" => {
+                    let g = lp_arg(mut p, w.script, true)
+                    g.italic.clear()
+                    lw_append(mut w, move g)
+                }
+                "mathit" => {
+                    let g = lp_arg(mut p, w.script, false)
+                    let len = g.buf.len()
+                    g.italic.clear()
+                    if len > 0u64 { g.italic.push(ByteRange { start: 0u64, end: len }) }
+                    lw_append(mut w, move g)
+                }
+                "mathbb" | "Bbb" => {
+                    let s = lp_raw_arg(mut p)
+                    let mb = std.bytes.Bytes.with_capacity(s.len() * 4u64)
+                    for c in s.chars() { mb.push_str(map_mathbb(c)) }
+                    lw_ord(mut w, std.bytes.Bytes.into_str(move mb) ?? "", false)
+                }
+                "begin" => {
+                    let env = lp_raw_arg(mut p)
+                    let g = lw_new(w.script, w.upright)
+                    lp_seq(mut p, mut g, .End)
+                    if p.i < p.toks.len() && p.toks[p.i] is .Cmd(e) && e == "end" {
+                        p.i = p.i + 1u64
+                        let _ = lp_raw_arg(mut p)
+                    }
+                    let body = (g.buf.to_str() ?? "").trim()
+                    match env {
+                        "pmatrix" => lw_ord(mut w, "(${body})", false),
+                        "bmatrix" => lw_ord(mut w, "[${body}]", false),
+                        "vmatrix" => lw_ord(mut w, "|${body}|", false),
+                        "cases" => lw_ord(mut w, "{ ${body}", false),
+                        _ => lw_ord(mut w, body, false),
+                    }
+                }
+                "end" => { let _ = lp_raw_arg(mut p) }
+                _ => {
+                    if accent_mark(name) is .Some(mark) {
+                        let g = lp_arg(mut p, w.script, w.upright)
+                        lw_append(mut w, move g)
+                        w.buf.push_str(mark)
+                    } else {
+                        lw_ord(mut w, "\\${name}", false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn latex_to_unicode(tex: str) -> MathText {
+    let toks = lex_latex(tex)
+    let p = LParser { toks, i: 0u64 }
+    let w = lw_new(false, false)
+    lp_seq(mut p, mut w, .Eof)
+    let raw = std.bytes.Bytes.into_str(move w.buf) ?? ""
+    let trimmed = raw.trim()
+    let raw_b: [u8] = raw
+    let lead: u64 = 0u64
+    while lead < raw_b.len() && (raw_b[lead] == ' ' || raw_b[lead] == '\t' || raw_b[lead] == '\n' || raw_b[lead] == '\r') {
+        lead = lead + 1u64
+    }
+    let italic: Vec<ByteRange> = Vec.new<ByteRange>()
+    let tlen = trimmed.len()
+    for r in w.italic {
+        let s = if r.start > lead { r.start - lead } else { 0u64 }
+        let e = if r.end > lead { r.end - lead } else { 0u64 }
+        let ec = if e > tlen { tlen } else { e }
+        if s < ec {
+            italic.push(ByteRange { start: s, end: ec })
+        }
+    }
+    MathText { text: trimmed, italic }
+}

@@ -1,0 +1,529 @@
+namespace mdcore
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CellCoord {
+    pub row: u64
+    pub col: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct GridSelection {
+    pub anchor: CellCoord
+    pub head: CellCoord
+}
+
+pub fn GridSelection.bounds(g: GridSelection) -> (u64, u64, u64, u64) {
+    let r0 = if g.anchor.row <= g.head.row { g.anchor.row } else { g.head.row }
+    let r1 = if g.anchor.row <= g.head.row { g.head.row } else { g.anchor.row }
+    let c0 = if g.anchor.col <= g.head.col { g.anchor.col } else { g.head.col }
+    let c1 = if g.anchor.col <= g.head.col { g.head.col } else { g.anchor.col }
+    (r0, r1, c0, c1)
+}
+
+pub fn GridSelection.contains(g: GridSelection, row: u64, col: u64) -> bool {
+    let (r0, r1, c0, c1) = g.bounds()
+    row >= r0 && row <= r1 && col >= c0 && col <= c1
+}
+
+/// Editable in-memory model of a Markdown pipe table (header = row 0, body = rows 1..).
+pub struct EditableTable {
+    pub aligns: Vec<Align>
+    pub rows: Vec<Vec<str>>
+    pub src_start: u64
+    pub src_end: u64
+}
+
+priv fn parse_align_cell(s: str) -> Align {
+    let t = s.trim()
+    let left = t.starts_with(":")
+    let right = t.ends_with(":")
+    if left && right { .Center }
+    else if right { .Right }
+    else if left { .Left }
+    else { .None }
+}
+
+priv fn format_align_cell(a: Align) -> str {
+    match a {
+        .None => "---",
+        .Left => ":---",
+        .Center => ":---:",
+        .Right => "---:",
+    }
+}
+
+/// Parse a Markdown pipe table from `[src_start, src_end)` in `buf`.
+pub fn parse_editable_table(buf: Buffer, src_start: u64, src_end: u64) -> Option<EditableTable> {
+    let st = buf.clamp_boundary(src_start)
+    let en = buf.clamp_boundary(src_end)
+    if st >= en { return .None }
+    let slice = buf.text[st..en].clone()
+    let lines = slice.lines()
+    if lines.len() < 2u64 { return .None }
+
+    let h_ranges = table_cells(lines[0u64])
+    if h_ranges.is_empty() { return .None }
+    let ncols = h_ranges.len()
+
+    let sep_ranges = table_cells(lines[1u64])
+    let aligns: Vec<Align> = Vec.with_capacity<Align>(ncols)
+    for ci in 0u64..ncols {
+        if ci < sep_ranges.len() {
+            let r = sep_ranges[ci]
+            aligns.push(parse_align_cell(lines[1u64][r.start..r.end].clone()))
+        } else {
+            aligns.push(.None)
+        }
+    }
+
+    let rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let header_row: Vec<str> = Vec.with_capacity<str>(ncols)
+    for r in h_ranges {
+        header_row.push(lines[0u64][r.start..r.end].clone())
+    }
+    rows.push(move header_row)
+
+    for li in 2u64..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() { continue }
+        let cr = table_cells(lines[li])
+        let row: Vec<str> = Vec.with_capacity<str>(ncols)
+        for ci in 0u64..ncols {
+            if ci < cr.len() {
+                let r = cr[ci]
+                row.push(lines[li][r.start..r.end].clone())
+            } else {
+                row.push("")
+            }
+        }
+        rows.push(move row)
+    }
+
+    .Some(EditableTable { aligns, rows, src_start: st, src_end: en })
+}
+
+/// Exact source byte range of a single table cell inside a `Buffer`, for live in-cell caret editing.
+@derive(Copy, Eq, Show)
+pub struct CellSpan {
+    pub line_ix: u64
+    pub start: u64
+    pub end: u64
+    pub table_last_row: u64
+    pub cols: u64
+}
+
+/// Locate the exact buffer byte range `[start, end)` of cell `(row, col)` in a table starting at `src_start`.
+/// Row 0 is header (line `base`), separator is `base + 1`, body row `r >= 1` is line `base + 1 + r`.
+pub fn find_table_cell_span(buf: Buffer, src_start: u64, src_end: u64, row: u64, col: u64) -> Option<CellSpan> {
+    let base_ln = buf.line_at_offset(buf.clamp_boundary(src_start))
+    let end_ln = buf.line_at_offset(buf.clamp_boundary(if src_end > 0u64 { src_end - 1u64 } else { 0u64 }))
+    if end_ln < base_ln + 1u64 { return .None }
+    let header_cells = table_cells(buf.line_text(base_ln))
+    if header_cells.is_empty() { return .None }
+    let ncols = header_cells.len()
+    let target_ln = if row == 0u64 { base_ln } else { base_ln + 1u64 + row }
+    if target_ln > end_ln { return .None }
+    let lstart = buf.line_start(target_ln)
+    let lt = buf.line_text(target_ln)
+    let cr = table_cells(lt)
+    let last_row = if end_ln >= base_ln + 2u64 { end_ln - base_ln - 1u64 } else { 0u64 }
+    if col < cr.len() {
+        .Some(CellSpan {
+            line_ix: target_ln,
+            start: lstart + cr[col].start,
+            end: lstart + cr[col].end,
+            table_last_row: last_row,
+            cols: ncols,
+        })
+    } else {
+        .None
+    }
+}
+
+/// Ensure a short GFM row has at least `col + 1` cells by appending ` |` separators if missing.
+pub fn ensure_table_cell_span(mut buf: Buffer, src_start: u64, src_end: u64, row: u64, col: u64) -> Option<CellSpan> {
+    if find_table_cell_span(buf, src_start, src_end, row, col) is .Some(cs) {
+        return .Some(cs)
+    }
+    let base_ln = buf.line_at_offset(buf.clamp_boundary(src_start))
+    let target_ln = if row == 0u64 { base_ln } else { base_ln + 1u64 + row }
+    if target_ln >= buf.line_count() { return .None }
+    let lt = buf.line_text(target_ln)
+    let cr = table_cells(lt)
+    if col < cr.len() { return find_table_cell_span(buf, src_start, src_end, row, col) }
+    let missing = (col + 1u64) - cr.len()
+    let lend = buf.line_end(target_ln)
+    let trimmed = lt.trim_end()
+    let has_trail = trimmed.ends_with("|") && !trimmed.ends_with("\\|")
+    let insert_at = if has_trail { buf.line_start(target_ln) + trimmed.len() - 1u64 } else { lend }
+    let pad = std.bytes.Bytes.new()
+    for _ in 0u64..missing { pad.push_str("|  ") }
+    let _ = buf.edit(insert_at, insert_at, std.bytes.Bytes.into_str(move pad) ?? "", insert_at, false)
+    find_table_cell_span(buf, src_start, buf.text.len(), row, col)
+}
+
+/// Encode text typed or pasted into a single Markdown table cell (`|` -> `\|`, `\n` -> `<br>`).
+pub fn encode_cell_text(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '|' {
+            out.push_str("\\|")
+        } else if c == '\r' && i + 1u64 < b.len() && b[i + 1u64] == '\n' {
+            out.push_str("<br>")
+            i = i + 2u64
+            continue
+        } else if c == '\n' {
+            out.push_str("<br>")
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+/// Serialize an `EditableTable` back to clean Markdown pipe table syntax with given line ending `nl`.
+pub fn EditableTable.to_markdown_nl(t: EditableTable, nl: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let ncols = t.aligns.len()
+    if ncols == 0u64 || t.rows.is_empty() { return "" }
+
+    out.push_str("|")
+    for ci in 0u64..ncols {
+        let cell = if ci < t.rows[0u64].len() { t.rows[0u64][ci].clone() } else { "" }
+        out.push_str(" ${cell} |")
+    }
+    out.push_str(nl)
+
+    out.push_str("|")
+    for ci in 0u64..ncols {
+        out.push_str(" ${format_align_cell(t.aligns[ci])} |")
+    }
+
+    for ri in 1u64..t.rows.len() {
+        out.push_str(nl)
+        out.push_str("|")
+        for ci in 0u64..ncols {
+            let cell = if ci < t.rows[ri].len() { t.rows[ri][ci].clone() } else { "" }
+            out.push_str(" ${cell} |")
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn EditableTable.to_markdown(t: EditableTable) -> str {
+    t.to_markdown_nl("\n")
+}
+
+pub fn EditableTable.commit(t: EditableTable, mut buf: Buffer, caret: u64) -> u64 {
+    let nl = buf.line_ending()
+    let md_str = t.to_markdown_nl(nl)
+    buf.edit(t.src_start, t.src_end, md_str, caret, false)
+}
+
+pub fn EditableTable.insert_row(mut t: EditableTable, at: u64) {
+    let ncols = t.aligns.len()
+    let empty_row: Vec<str> = Vec.with_capacity<str>(ncols)
+    for _ in 0u64..ncols { empty_row.push("") }
+    let idx = if at > t.rows.len() { t.rows.len() } else { at }
+    let old_rows = std.mem.take(mut t.rows)
+    let next: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(old_rows.len() + 1u64)
+    let i: u64 = 0u64
+    let inserted = false
+    for r in move old_rows {
+        if i == idx {
+            next.push(empty_row.clone())
+            inserted = true
+        }
+        next.push(move r)
+        i = i + 1u64
+    }
+    if !inserted { next.push(move empty_row) }
+    t.rows = move next
+}
+
+pub fn EditableTable.delete_row(mut t: EditableTable, at: u64) {
+    if t.rows.len() <= 1u64 || at >= t.rows.len() { return }
+    let old_rows = std.mem.take(mut t.rows)
+    let next: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(old_rows.len() - 1u64)
+    let i: u64 = 0u64
+    for r in move old_rows {
+        if i != at { next.push(move r) }
+        i = i + 1u64
+    }
+    t.rows = move next
+}
+
+pub fn EditableTable.insert_col(mut t: EditableTable, at: u64) {
+    let idx = if at > t.aligns.len() { t.aligns.len() } else { at }
+    let next_aligns: Vec<Align> = Vec.with_capacity<Align>(t.aligns.len() + 1u64)
+    for i in 0u64..=t.aligns.len() {
+        if i == idx { next_aligns.push(.None) }
+        if i < t.aligns.len() { next_aligns.push(t.aligns[i]) }
+    }
+    t.aligns = move next_aligns
+    let old_rows = std.mem.take(mut t.rows)
+    let next_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(old_rows.len())
+    for r in move old_rows {
+        let nr: Vec<str> = Vec.with_capacity<str>(r.len() + 1u64)
+        for ci in 0u64..=r.len() {
+            if ci == idx { nr.push("") }
+            if ci < r.len() { nr.push(r[ci].clone()) }
+        }
+        next_rows.push(move nr)
+    }
+    t.rows = move next_rows
+}
+
+pub fn EditableTable.delete_col(mut t: EditableTable, at: u64) {
+    if t.aligns.len() <= 1u64 || at >= t.aligns.len() { return }
+    let next_aligns: Vec<Align> = Vec.with_capacity<Align>(t.aligns.len() - 1u64)
+    for i in 0u64..t.aligns.len() {
+        if i != at { next_aligns.push(t.aligns[i]) }
+    }
+    t.aligns = move next_aligns
+    let old_rows = std.mem.take(mut t.rows)
+    let next_rows: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(old_rows.len())
+    for r in move old_rows {
+        let nr: Vec<str> = Vec.with_capacity<str>(r.len())
+        for ci in 0u64..r.len() {
+            if ci != at { nr.push(r[ci].clone()) }
+        }
+        next_rows.push(move nr)
+    }
+    t.rows = move next_rows
+}
+
+pub fn EditableTable.move_row(mut t: EditableTable, from: u64, to: u64) {
+    let n = t.rows.len()
+    if from >= n || to >= n || from == to { return }
+    let moved = t.rows[from].clone()
+    let without: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(n - 1u64)
+    for i in 0u64..n {
+        if i != from { without.push(t.rows[i].clone()) }
+    }
+    let out: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(n)
+    let inserted = false
+    for i in 0u64..without.len() {
+        if i == to { out.push(moved.clone()); inserted = true }
+        out.push(without[i].clone())
+    }
+    if !inserted { out.push(move moved) }
+    t.rows = move out
+}
+
+pub fn EditableTable.move_col(mut t: EditableTable, from: u64, to: u64) {
+    let n = t.aligns.len()
+    if from >= n || to >= n || from == to { return }
+    let moved_a = t.aligns[from]
+    let wa: Vec<Align> = Vec.with_capacity<Align>(n - 1u64)
+    for i in 0u64..n { if i != from { wa.push(t.aligns[i]) } }
+    let oa: Vec<Align> = Vec.with_capacity<Align>(n)
+    let ins_a = false
+    for i in 0u64..wa.len() {
+        if i == to { oa.push(moved_a); ins_a = true }
+        oa.push(wa[i])
+    }
+    if !ins_a { oa.push(moved_a) }
+    t.aligns = move oa
+
+    for ri in 0u64..t.rows.len() {
+        let row = t.rows[ri].clone()
+        if row.len() != n { continue }
+        let mv = row[from].clone()
+        let wr: Vec<str> = Vec.with_capacity<str>(n - 1u64)
+        for i in 0u64..n { if i != from { wr.push(row[i].clone()) } }
+        let orow: Vec<str> = Vec.with_capacity<str>(n)
+        let ins_r = false
+        for i in 0u64..wr.len() {
+            if i == to { orow.push(mv.clone()); ins_r = true }
+            orow.push(wr[i].clone())
+        }
+        if !ins_r { orow.push(move mv) }
+        t.rows[ri] = move orow
+    }
+}
+
+priv fn cell_char_count(s: str) -> u64 {
+    let c: u64 = 0u64
+    for _ in s.chars() { c = c + 1u64 }
+    c
+}
+
+/// Copy a rectangular grid selection as a padded Markdown pipe table with plain `---` separators (matching `mdeditor-rs`).
+pub fn EditableTable.copy_rect(t: EditableTable, sel: GridSelection) -> str {
+    let (r0, r1, c0, c1) = sel.bounds()
+    let ncols = (c1 - c0) + 1u64
+    let widths: Vec<u64> = Vec.with_capacity<u64>(ncols)
+    for _ in 0u64..ncols { widths.push(3u64) }
+
+    let sub_rows: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    for ri in r0..=r1 {
+        if ri >= t.rows.len() { break }
+        let sr: Vec<str> = Vec.new<str>()
+        for ci in c0..=c1 {
+            let cell = if ci < t.rows[ri].len() { t.rows[ri][ci].clone() } else { "" }
+            let clen = cell_char_count(cell)
+            let wi = ci - c0
+            if clen > widths[wi] { widths[wi] = clen }
+            sr.push(move cell)
+        }
+        sub_rows.push(move sr)
+    }
+    if sub_rows.is_empty() { return "" }
+
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    // Header row
+    out.push_byte('|')
+    for wi in 0u64..ncols {
+        let cell = sub_rows[0u64][wi]
+        let pad = if widths[wi] > cell_char_count(cell) { widths[wi] - cell_char_count(cell) } else { 0u64 }
+        out.push_byte(' ')
+        out.push_str(cell)
+        for _ in 0u64..pad { out.push_byte(' ') }
+        out.push_str(" |")
+    }
+    // Plain `---` separator row
+    out.push_str("\n|")
+    for wi in 0u64..ncols {
+        out.push_byte(' ')
+        for _ in 0u64..widths[wi] { out.push_byte('-') }
+        out.push_str(" |")
+    }
+    // Body rows
+    for ri in 1u64..sub_rows.len() {
+        out.push_str("\n|")
+        for wi in 0u64..ncols {
+            let cell = sub_rows[ri][wi]
+            let pad = if widths[wi] > cell_char_count(cell) { widths[wi] - cell_char_count(cell) } else { 0u64 }
+            out.push_byte(' ')
+            out.push_str(cell)
+            for _ in 0u64..pad { out.push_byte(' ') }
+            out.push_str(" |")
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Paste a Markdown table or TSV string (or single-cell multiline text) into `t` starting at `(top_row, left_col)`.
+/// Returns the pasted `GridSelection` bounds so the caller can keep the pasted rectangle selected!
+pub fn EditableTable.paste_at_rect(mut t: EditableTable, top_row: u64, left_col: u64, clip: str) -> Option<GridSelection> {
+    let lines = clip.lines()
+    let parsed: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let is_pipe = lines.len() > 0u64 && lines[0u64].trim().starts_with("|")
+    let has_tab = std.bytes.find_byte(clip, 0u64, clip.len(), '\t') < clip.len()
+
+    // Plain multiline text without tabs or pipes pastes into a single cell with `<br>` and `\|` encoding!
+    if !is_pipe && !has_tab {
+        let encoded = encode_cell_text(clip.trim_end())
+        let row: Vec<str> = [move encoded]
+        parsed.push(move row)
+    } else {
+        for li in 0u64..lines.len() {
+            let line = lines[li]
+            if line.trim().is_empty() { continue }
+            if is_pipe {
+                if li == 1u64 {
+                    let cr = table_cells(line)
+                    let all_sep = cr.len() > 0u64
+                    for r in cr {
+                        let s = line[r.start..r.end].trim()
+                        let sb: [u8] = s
+                        for k in 0u64..sb.len() {
+                            if sb[k] != '-' && sb[k] != ':' { all_sep = false }
+                        }
+                    }
+                    if all_sep { continue }
+                }
+                let cr = table_cells(line)
+                let row: Vec<str> = Vec.new<str>()
+                for r in cr { row.push(line[r.start..r.end].clone()) }
+                parsed.push(move row)
+            } else {
+                let cols = line.split("\t")
+                let row: Vec<str> = Vec.new<str>()
+                for c in cols { row.push(encode_cell_text(c)) }
+                parsed.push(move row)
+            }
+        }
+    }
+    if parsed.is_empty() { return .None }
+    let max_cols: u64 = 0u64
+    for r in parsed { if r.len() > max_cols { max_cols = r.len() } }
+    if max_cols == 0u64 { return .None }
+    while t.aligns.len() < left_col + max_cols {
+        t.insert_col(t.aligns.len())
+    }
+    while t.rows.len() < top_row + parsed.len() {
+        t.insert_row(t.rows.len())
+    }
+    for ri in 0u64..parsed.len() {
+        for ci in 0u64..parsed[ri].len() {
+            t.rows[top_row + ri][left_col + ci] = parsed[ri][ci].clone()
+        }
+    }
+    .Some(GridSelection {
+        anchor: CellCoord { row: top_row, col: left_col },
+        head: CellCoord { row: top_row + parsed.len() - 1u64, col: left_col + max_cols - 1u64 },
+    })
+}
+
+pub fn EditableTable.paste_at(mut t: EditableTable, top_row: u64, left_col: u64, clip: str) {
+    let _ = t.paste_at_rect(top_row, left_col, clip)
+}
+
+pub fn EditableTable.clear_rect(mut t: EditableTable, sel: GridSelection) {
+    let (r0, r1, c0, c1) = sel.bounds()
+    for ri in r0..=r1 {
+        if ri >= t.rows.len() { break }
+        for ci in c0..=c1 {
+            if ci < t.rows[ri].len() {
+                t.rows[ri][ci] = ""
+            }
+        }
+    }
+}
+
+priv fn toggle_cell_marker_str(s: str, delim: str) -> str {
+    if s.is_empty() { return "" }
+    let sb: [u8] = s
+    let n = sb.len()
+    let ls: u64 = 0u64
+    while ls < n && sb[ls] == '*' { ls = ls + 1u64 }
+    let rs: u64 = 0u64
+    while rs < n && sb[n - 1u64 - rs] == '*' { rs = rs + 1u64 }
+
+    // Check if the outer marker actually wraps the ENTIRE cell (not `**a** and **b**`)
+    let inner_ok = if delim == "*" {
+        (ls & 1u64) == 1u64 && (rs & 1u64) == 1u64 && n > 2u64
+    } else if delim == "**" {
+        ls >= 2u64 && rs >= 2u64 && n > 4u64
+    } else {
+        s.starts_with(delim) && s.ends_with(delim) && n > delim.len() * 2u64
+    }
+    if inner_ok {
+        let dlen = delim.len()
+        let mid = s[dlen..n - dlen].clone()
+        // Verify no premature closing pair inside `mid` (e.g. `**a** and **b**` has `**` in middle)
+        if delim == "**" && mid.contains("**") {
+            return "${delim}${s}${delim}"
+        }
+        return mid
+    }
+    "${delim}${s}${delim}"
+}
+
+pub fn EditableTable.format_rect(mut t: EditableTable, sel: GridSelection, delim: str) {
+    let (r0, r1, c0, c1) = sel.bounds()
+    for ri in r0..=r1 {
+        if ri >= t.rows.len() { break }
+        for ci in c0..=c1 {
+            if ci < t.rows[ri].len() {
+                t.rows[ri][ci] = toggle_cell_marker_str(t.rows[ri][ci].clone(), delim)
+            }
+        }
+    }
+}

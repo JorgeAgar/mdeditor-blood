@@ -1,0 +1,981 @@
+namespace mdcore
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Tok {
+    Keyword
+    Type
+    Function
+    String
+    Number
+    Comment
+    Constant
+    Attr
+    Variable
+    Tag
+    Property
+    Inserted
+    Deleted
+    Meta
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Highlight {
+    pub start: u64
+    pub end: u64
+    pub tok: Tok
+}
+
+priv fn push_hl(mut out: Vec<Highlight>, start: u64, end: u64, tok: Tok) {
+    if start >= end { return }
+    let n = out.len()
+    if n > 0u64 {
+        let last = out[n - 1u64]
+        if last.tok == tok && last.end == start {
+            out[n - 1u64] = Highlight { start: last.start, end, tok }
+            return
+        }
+    }
+    out.push(Highlight { start, end, tok })
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+@inline(always)
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+@inline(always)
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+@inline(always)
+priv fn is_ascii_alnum(c: u8) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c)
+}
+
+@inline(always)
+priv fn is_ident_start(c: u8) -> bool {
+    is_ascii_alpha(c) || c == '_' || c >= 0x80u8
+}
+
+@inline(always)
+priv fn is_ident(c: u8) -> bool {
+    is_ascii_alnum(c) || c == '_' || c >= 0x80u8
+}
+
+@inline(always)
+priv fn to_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn eq_bytes_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if to_lower_byte(a[i]) != to_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn starts_at(b: [u8], i: u64, pat: [u8]) -> bool {
+    if pat.len() == 0u64 || i + pat.len() > b.len() { return false }
+    for k in 0u64..pat.len() {
+        if b[i + k] != pat[k] { return false }
+    }
+    true
+}
+
+priv fn has_word(list: str, w: [u8], ignore_case: bool) -> bool {
+    let lb: [u8] = list
+    let n = lb.len()
+    let wn = w.len()
+    if wn == 0u64 || n == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && lb[i] == ' ' { i = i + 1u64 }
+        let st = i
+        while i < n && lb[i] != ' ' { i = i + 1u64 }
+        if i - st == wn {
+            let matched = if ignore_case { eq_bytes_ci(lb[st..i], w) } else { eq_bytes(lb[st..i], w) }
+            if matched { return true }
+        }
+    }
+    false
+}
+
+priv fn line_end(b: [u8], i: u64) -> u64 {
+    std.bytes.find_byte(b, i, b.len(), '\n')
+}
+
+priv fn next_non_space(b: [u8], i: u64) -> Option<u8> {
+    let j = i
+    while j < b.len() && (b[j] == ' ' || b[j] == '\t') { j = j + 1u64 }
+    if j < b.len() { .Some(b[j]) } else { .None }
+}
+
+priv fn is_hex_prefix(b: [u8], end: u64) -> bool {
+    let s = end
+    while s > 0u64 && is_ascii_alnum(b[s - 1u64]) { s = s - 1u64 }
+    end - s >= 2u64 && b[s] == '0' && (b[s + 1u64] == 'x' || b[s + 1u64] == 'X')
+}
+
+priv fn number_end(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() {
+        let c = b[i]
+        let is_exp = (c == '+' || c == '-') && i > start && (b[i - 1u64] == 'e' || b[i - 1u64] == 'E') && !is_hex_prefix(b, i)
+        let is_dot = c == '.' && i + 1u64 < b.len() && is_ascii_digit(b[i + 1u64])
+        if is_ascii_alnum(c) || c == '_' || is_dot || is_exp {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn string_end(b: [u8], start: u64, q: u8, escapes: bool) -> u64 {
+    let j = start + 1u64
+    while j < b.len() {
+        let c = b[j]
+        if escapes && c == '\\' {
+            j = j + 2u64
+            continue
+        }
+        if c == q { return j + 1u64 }
+        if c == '\n' && q != '`' { return j }
+        j = j + 1u64
+    }
+    b.len()
+}
+
+priv fn triple_end(b: [u8], start: u64, q: u8, escapes: bool) -> u64 {
+    let j = start + 3u64
+    while j < b.len() {
+        if escapes && b[j] == '\\' {
+            j = j + 2u64
+            continue
+        }
+        if j + 2u64 < b.len() && b[j] == q && b[j + 1u64] == q && b[j + 2u64] == q {
+            return j + 3u64
+        }
+        j = j + 1u64
+    }
+    b.len()
+}
+
+priv fn block_comment_end(b: [u8], from: u64, open_s: str, close_s: str, nested: bool) -> u64 {
+    let open: [u8] = open_s
+    let close: [u8] = close_s
+    let depth: u64 = 1u64
+    let j = from
+    while j < b.len() {
+        if starts_at(b, j, close) {
+            depth = depth - 1u64
+            j = j + close.len()
+            if depth == 0u64 { return j }
+        } else if nested && starts_at(b, j, open) {
+            depth = depth + 1u64
+            j = j + open.len()
+        } else {
+            j = j + 1u64
+        }
+    }
+    b.len()
+}
+
+priv struct LangDef {
+    keywords: str
+    types: str
+    constants: str
+    line_comment1: str
+    line_comment2: str
+    block_open: str
+    block_close: str
+    nested_comments: bool
+    quote_double: bool
+    quote_single: bool
+    quote_backtick: bool
+    triple_quotes: bool
+    raw_triple_quotes: bool
+    caps_are_types: bool
+    ignore_case: bool
+    at_attrs: bool
+    dollar_vars: bool
+    rust_like: bool
+    preprocessor: bool
+    json_keys: bool
+    css: bool
+    fn_keywords: str
+}
+
+priv fn base_lang() -> LangDef {
+    LangDef {
+        keywords: "",
+        types: "",
+        constants: "true false null",
+        line_comment1: "",
+        line_comment2: "",
+        block_open: "",
+        block_close: "",
+        nested_comments: false,
+        quote_double: true,
+        quote_single: true,
+        quote_backtick: false,
+        triple_quotes: false,
+        raw_triple_quotes: false,
+        caps_are_types: false,
+        ignore_case: false,
+        at_attrs: false,
+        dollar_vars: false,
+        rust_like: false,
+        preprocessor: false,
+        json_keys: false,
+        css: false,
+        fn_keywords: "",
+    }
+}
+
+priv const C_TYPES: str = "void char short int long float double signed unsigned bool size_t ssize_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t uintptr_t intptr_t ptrdiff_t wchar_t FILE auto"
+priv const C_KEYWORDS: str = "if else for while do switch case default break continue return goto struct union enum typedef sizeof static extern const volatile register inline restrict _Bool _Static_assert"
+priv const CPP_KEYWORDS: str = "if else for while do switch case default break continue return goto struct union enum typedef sizeof static extern const volatile register inline class namespace template typename public private protected virtual override final friend operator new delete this using try catch throw noexcept constexpr consteval constinit explicit mutable static_cast dynamic_cast const_cast reinterpret_cast decltype concept requires co_await co_return co_yield export import module"
+priv const JS_KEYWORDS: str = "async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch throw try typeof var void while with yield as"
+priv const TS_KEYWORDS: str = "async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch throw try typeof var void while with yield as interface type enum implements declare namespace module abstract public private protected readonly keyof infer is satisfies"
+
+priv fn lookup_lang(lang: str) -> Option<LangDef> {
+    let b = base_lang()
+    match lang {
+        "blood" | "bl" => .Some(LangDef {
+            keywords: "namespace pub priv fn struct enum trait impl type const let mut move view linear if else match for in while loop break continue return try catch fail defer errdefer needs fails provide service layer bundle extern requires ensures assert test is where all fork race scope",
+            types: "u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool str Vec Map Set Option Result Box Bytes Ordering",
+            constants: "true false Some None Ok Err",
+            line_comment1: "//",
+            quote_single: false,
+            caps_are_types: true,
+            at_attrs: true,
+            fn_keywords: "fn",
+            ..b
+        }),
+        "rust" | "rs" => .Some(LangDef {
+            keywords: "as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return static struct trait type unsafe use where while union macro_rules yield",
+            types: "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str",
+            constants: "true false self Self super None Some Ok Err",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            nested_comments: true,
+            quote_single: false,
+            caps_are_types: true,
+            rust_like: true,
+            fn_keywords: "fn",
+            ..b
+        }),
+        "c" | "h" => .Some(LangDef {
+            keywords: C_KEYWORDS,
+            types: C_TYPES,
+            constants: "true false NULL nullptr",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            preprocessor: true,
+            ..b
+        }),
+        "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hxx" | "objc" | "objective-c" | "cuda" | "glsl" | "hlsl" | "wgsl" | "metal" => .Some(LangDef {
+            keywords: CPP_KEYWORDS,
+            types: C_TYPES,
+            constants: "true false NULL nullptr",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            preprocessor: true,
+            caps_are_types: true,
+            ..b
+        }),
+        "cs" | "csharp" | "c#" => .Some(LangDef {
+            keywords: "abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach goto if implicit in interface internal is lock namespace new operator out override params private protected public readonly ref return sealed sizeof stackalloc static struct switch this throw try typeof unchecked unsafe using var virtual volatile while yield record init get set when where",
+            types: "bool byte char decimal double float int long object sbyte short string uint ulong ushort void dynamic",
+            constants: "true false null this",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            caps_are_types: true,
+            preprocessor: true,
+            ..b
+        }),
+        "go" | "golang" => .Some(LangDef {
+            keywords: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var",
+            types: "bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr any",
+            constants: "true false nil iota",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            quote_backtick: true,
+            fn_keywords: "func",
+            ..b
+        }),
+        "java" | "groovy" => .Some(LangDef {
+            keywords: "abstract assert break case catch class const continue default do else enum extends final finally for goto if implements import instanceof interface native new package private protected public return static strictfp super switch synchronized throw throws transient try volatile while var record sealed permits yield",
+            types: "boolean byte char double float int long short void",
+            constants: "true false null this",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            caps_are_types: true,
+            at_attrs: true,
+            ..b
+        }),
+        "kotlin" | "kt" | "kts" => .Some(LangDef {
+            keywords: "as break class continue do else for fun if in interface is object package return super throw try typealias typeof val var when while by catch constructor companion data enum finally get import init inline internal lateinit open operator out override private protected public sealed set suspend vararg where",
+            constants: "true false null this it",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            nested_comments: true,
+            triple_quotes: true,
+            raw_triple_quotes: true,
+            caps_are_types: true,
+            at_attrs: true,
+            fn_keywords: "fun",
+            ..b
+        }),
+        "swift" => .Some(LangDef {
+            keywords: "associatedtype class deinit enum extension fileprivate func import init inout internal let open operator private protocol public rethrows static struct subscript typealias var break case continue default defer do else fallthrough for guard if in repeat return switch where while as catch is throw throws try async await some any mutating",
+            constants: "true false nil self Self super",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            nested_comments: true,
+            quote_single: false,
+            triple_quotes: true,
+            caps_are_types: true,
+            at_attrs: true,
+            fn_keywords: "func",
+            ..b
+        }),
+        "dart" => .Some(LangDef {
+            keywords: "abstract as assert async await break case catch class const continue covariant default deferred do dynamic else enum export extends extension external factory final finally for get if implements import in interface is late library mixin new operator part required rethrow return set static super switch sync this throw try typedef var void while with yield",
+            constants: "true false null this",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            nested_comments: true,
+            triple_quotes: true,
+            caps_are_types: true,
+            at_attrs: true,
+            ..b
+        }),
+        "scala" => .Some(LangDef {
+            keywords: "abstract case catch class def do else extends final finally for forSome if implicit import lazy match new object override package private protected return sealed super throw trait try type val var while with yield given using enum then",
+            constants: "true false null this",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            nested_comments: true,
+            triple_quotes: true,
+            raw_triple_quotes: true,
+            caps_are_types: true,
+            at_attrs: true,
+            fn_keywords: "def",
+            ..b
+        }),
+        "js" | "javascript" | "jsx" | "mjs" | "cjs" => .Some(LangDef {
+            keywords: JS_KEYWORDS,
+            constants: "true false null undefined this NaN Infinity",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            quote_backtick: true,
+            caps_are_types: true,
+            fn_keywords: "function",
+            ..b
+        }),
+        "ts" | "typescript" | "tsx" | "mts" => .Some(LangDef {
+            keywords: TS_KEYWORDS,
+            types: "string number boolean any unknown never void object bigint symbol",
+            constants: "true false null undefined this NaN Infinity",
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            quote_backtick: true,
+            caps_are_types: true,
+            at_attrs: true,
+            fn_keywords: "function",
+            ..b
+        }),
+        "py" | "python" | "python3" | "py3" | "pyi" | "gdscript" => .Some(LangDef {
+            keywords: "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case print",
+            types: "int float str bool list dict set tuple bytes object type complex frozenset",
+            constants: "True False None self cls",
+            line_comment1: "#",
+            triple_quotes: true,
+            caps_are_types: true,
+            at_attrs: true,
+            fn_keywords: "def class",
+            ..b
+        }),
+        "rb" | "ruby" => .Some(LangDef {
+            keywords: "alias and begin break case class def defined? do else elsif end ensure for if in module next not or redo rescue retry return super then undef unless until when while yield require require_relative include extend attr_reader attr_writer attr_accessor private protected public",
+            constants: "true false nil self",
+            line_comment1: "#",
+            quote_backtick: true,
+            caps_are_types: true,
+            fn_keywords: "def",
+            ..b
+        }),
+        "php" => .Some(LangDef {
+            keywords: "abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enddeclare endfor endforeach endif endswitch endwhile extends final finally fn for foreach function global goto if implements include include_once instanceof insteadof interface isset list match namespace new or print private protected public readonly require require_once return static switch throw trait try unset use var while xor yield",
+            constants: "true false null TRUE FALSE NULL",
+            line_comment1: "//",
+            line_comment2: "#",
+            block_open: "/*",
+            block_close: "*/",
+            caps_are_types: true,
+            dollar_vars: true,
+            fn_keywords: "function",
+            ..b
+        }),
+        "lua" => .Some(LangDef {
+            keywords: "and break do else elseif end for function goto if in local not or repeat return then until while",
+            constants: "true false nil self",
+            line_comment1: "--",
+            block_open: "--[[",
+            block_close: "]]",
+            fn_keywords: "function",
+            ..b
+        }),
+        "sql" | "mysql" | "sqlite" | "plsql" | "psql" | "postgresql" => .Some(LangDef {
+            keywords: "select from where and or not insert into values update set delete create table drop alter add column index view join inner left right outer full on as group by order having limit offset union all distinct case when then else end is in exists between like primary key foreign references default unique check constraint begin commit rollback transaction with recursive returning asc desc cascade if replace grant revoke database schema trigger procedure function return returns declare cross natural using over partition window",
+            types: "int integer smallint bigint serial bigserial real double precision float numeric decimal varchar char text boolean bool date time timestamp timestamptz interval uuid json jsonb blob bytea",
+            constants: "true false null",
+            line_comment1: "--",
+            block_open: "/*",
+            block_close: "*/",
+            nested_comments: lang == "psql" || lang == "postgresql",
+            ignore_case: true,
+            ..b
+        }),
+        "css" | "scss" | "sass" | "less" => .Some(LangDef {
+            keywords: "important",
+            constants: "",
+            block_open: "/*",
+            block_close: "*/",
+            at_attrs: true,
+            css: true,
+            ..b
+        }),
+        "json" | "jsonc" | "json5" | "geojson" => .Some(LangDef {
+            line_comment1: "//",
+            block_open: "/*",
+            block_close: "*/",
+            quote_single: false,
+            json_keys: true,
+            ..b
+        }),
+        "haskell" | "hs" => .Some(LangDef {
+            keywords: "case class data default deriving do else foreign if import in infix infixl infixr instance let module newtype of then type where qualified as hiding forall",
+            constants: "True False Nothing Just",
+            line_comment1: "--",
+            block_open: "{-",
+            block_close: "-}",
+            nested_comments: true,
+            quote_single: false,
+            caps_are_types: true,
+            ..b
+        }),
+        "zig" => .Some(LangDef {
+            keywords: "addrspace align allowzero and anyframe anytype asm async await break callconv catch comptime const continue defer else enum errdefer error export extern fn for if inline noalias nosuspend noinline opaque or orelse packed pub resume return linksection struct suspend switch test threadlocal try union unreachable usingnamespace var volatile while",
+            types: "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f16 f32 f64 f128 bool void noreturn type anyerror comptime_int comptime_float",
+            constants: "true false null undefined",
+            line_comment1: "//",
+            caps_are_types: true,
+            fn_keywords: "fn",
+            ..b
+        }),
+        "nix" => .Some(LangDef {
+            keywords: "let in with rec inherit if then else assert import",
+            constants: "true false null",
+            line_comment1: "#",
+            block_open: "/*",
+            block_close: "*/",
+            quote_single: false,
+            ..b
+        }),
+        "elixir" | "ex" | "exs" => .Some(LangDef {
+            keywords: "def defp defmodule defmacro defstruct defprotocol defimpl do end fn if else unless case cond with for receive try catch rescue after raise import alias require use when and or not in quote unquote",
+            constants: "true false nil",
+            line_comment1: "#",
+            triple_quotes: true,
+            caps_are_types: true,
+            fn_keywords: "def defp",
+            ..b
+        }),
+        "make" | "makefile" | "mk" => .Some(LangDef {
+            keywords: "ifeq ifneq ifdef ifndef else endif include define endef export override",
+            constants: "",
+            line_comment1: "#",
+            dollar_vars: true,
+            ..b
+        }),
+        "dockerfile" | "docker" | "containerfile" => .Some(LangDef {
+            keywords: "FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL AS",
+            constants: "",
+            line_comment1: "#",
+            dollar_vars: true,
+            ..b
+        }),
+        _ => .None,
+    }
+}
+
+priv fn is_quote(l: LangDef, c: u8) -> bool {
+    (c == '"' && l.quote_double) || (c == '\'' && l.quote_single) || (c == '`' && l.quote_backtick)
+}
+
+priv fn is_all_caps_ident(w: [u8]) -> bool {
+    if w.len() < 2u64 { return false }
+    let has_alpha = false
+    for i in 0u64..w.len() {
+        let c = w[i]
+        if c >= 'A' && c <= 'Z' {
+            has_alpha = true
+        } else if is_ascii_digit(c) || c == '_' {
+            ()
+        } else {
+            return false
+        }
+    }
+    has_alpha
+}
+
+priv fn hl_generic(code: str, l: LangDef, mut out: Vec<Highlight>) {
+    let b: [u8] = code
+    let n = b.len()
+    let i: u64 = 0u64
+    let line_start = true
+    let prev_fn_kw = false
+    let depth: i64 = 0i64
+    let lc1: [u8] = l.line_comment1
+    let lc2: [u8] = l.line_comment2
+    let bo: [u8] = l.block_open
+
+    while i < n {
+        let c = b[i]
+        if c == '\n' {
+            line_start = true
+            i = i + 1u64
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            i = i + 1u64
+            continue
+        }
+        let at_line_start = line_start
+        line_start = false
+
+        // Block comment first (e.g. Lua --[[ before --)
+        if bo.len() > 0u64 && starts_at(b, i, bo) {
+            let end = block_comment_end(b, i + bo.len(), l.block_open, l.block_close, l.nested_comments)
+            push_hl(mut out, i, end, .Comment)
+            i = end
+            continue
+        }
+        // Line comments
+        if (lc1.len() > 0u64 && starts_at(b, i, lc1)) || (lc2.len() > 0u64 && starts_at(b, i, lc2)) {
+            let end = line_end(b, i)
+            push_hl(mut out, i, end, .Comment)
+            i = end
+            continue
+        }
+        // C preprocessor
+        if l.preprocessor && at_line_start && c == '#' {
+            let end = line_end(b, i)
+            push_hl(mut out, i, end, .Attr)
+            i = end
+            continue
+        }
+        // Rust attributes #[...] / #![...]
+        if l.rust_like && c == '#' && i + 1u64 < n && (b[i + 1u64] == '[' || (b[i + 1u64] == '!' && i + 2u64 < n && b[i + 2u64] == '[')) {
+            let j = i + 1u64
+            let bd: u64 = 0u64
+            while j < n {
+                if b[j] == '[' { bd = bd + 1u64 }
+                else if b[j] == ']' {
+                    if bd <= 1u64 { j = j + 1u64; break }
+                    bd = bd - 1u64
+                }
+                j = j + 1u64
+            }
+            push_hl(mut out, i, j, .Attr)
+            i = j
+            continue
+        }
+        // @attr / CSS @rule
+        if l.at_attrs && c == '@' && i + 1u64 < n && is_ident_start(b[i + 1u64]) {
+            let j = i + 2u64
+            while j < n && (is_ident(b[j]) || (l.css && b[j] == '-')) { j = j + 1u64 }
+            push_hl(mut out, i, j, if l.css { .Keyword } else { .Attr })
+            i = j
+            continue
+        }
+        // $var
+        if l.dollar_vars && c == '$' && i + 1u64 < n && (is_ident_start(b[i + 1u64]) || b[i + 1u64] == '{' || b[i + 1u64] == '(') {
+            let j = i + 1u64
+            if b[j] == '{' {
+                while j < n && b[j] != '}' && b[j] != '\n' { j = j + 1u64 }
+                if j < n && b[j] == '}' { j = j + 1u64 }
+            } else if b[j] == '(' {
+                while j < n && b[j] != ')' && b[j] != '\n' { j = j + 1u64 }
+                if j < n && b[j] == ')' { j = j + 1u64 }
+            } else {
+                while j < n && is_ident(b[j]) { j = j + 1u64 }
+            }
+            push_hl(mut out, i, j, .Variable)
+            i = j
+            continue
+        }
+        // Rust lifetime or char literal
+        if l.rust_like && c == '\'' {
+            if i + 2u64 < n && b[i + 1u64] == '\\' {
+                let end = string_end(b, i, '\'', true)
+                push_hl(mut out, i, end, .String)
+                i = end
+                continue
+            }
+            if i + 2u64 < n && b[i + 2u64] == '\'' {
+                push_hl(mut out, i, i + 3u64, .String)
+                i = i + 3u64
+                continue
+            }
+            if i + 1u64 < n && is_ident_start(b[i + 1u64]) {
+                let j = i + 2u64
+                while j < n && is_ident(b[j]) { j = j + 1u64 }
+                push_hl(mut out, i, j, .Attr)
+                i = j
+                continue
+            }
+        }
+        // Strings
+        if is_quote(l, c) {
+            let end = if l.triple_quotes && i + 2u64 < n && b[i + 1u64] == c && b[i + 2u64] == c {
+                triple_end(b, i, c, !l.raw_triple_quotes)
+            } else {
+                string_end(b, i, c, c != '`')
+            }
+            let tok: Tok = if l.json_keys && next_non_space(b, end) is .Some(':') { .Property } else { .String }
+            push_hl(mut out, i, end, tok)
+            prev_fn_kw = false
+            i = end
+            continue
+        }
+        // CSS hex color
+        if l.css && c == '#' && i + 1u64 < n && is_ascii_alnum(b[i + 1u64]) {
+            let j = i + 1u64
+            while j < n && is_ascii_alnum(b[j]) { j = j + 1u64 }
+            push_hl(mut out, i, j, .Number)
+            i = j
+            continue
+        }
+        // Numbers
+        if is_ascii_digit(c) {
+            let end = number_end(b, i)
+            push_hl(mut out, i, end, .Number)
+            prev_fn_kw = false
+            i = end
+            continue
+        }
+        // Braces (for CSS property depth)
+        if c == '{' {
+            depth = depth + 1i64
+            prev_fn_kw = false
+            i = i + 1u64
+            continue
+        }
+        if c == '}' {
+            if depth > 0i64 { depth = depth - 1i64 }
+            prev_fn_kw = false
+            i = i + 1u64
+            continue
+        }
+        // Identifiers / keywords
+        if is_ident_start(c) {
+            let j = i + 1u64
+            while j < n && (is_ident(b[j]) || (l.css && b[j] == '-')) { j = j + 1u64 }
+            let word = b[i..j]
+            // Rust raw string r#"..."#
+            if l.rust_like && j - i == 1u64 && (c == 'r' || c == 'b') && j < n && (b[j] == '"' || b[j] == '#') {
+                let hashes: u64 = 0u64
+                let k = j
+                while k < n && b[k] == '#' { hashes = hashes + 1u64; k = k + 1u64 }
+                if k < n && b[k] == '"' {
+                    let p = k + 1u64
+                    while p < n {
+                        if b[p] == '"' {
+                            let h: u64 = 0u64
+                            while h < hashes && p + 1u64 + h < n && b[p + 1u64 + h] == '#' { h = h + 1u64 }
+                            if h == hashes { p = p + 1u64 + hashes; break }
+                        }
+                        p = p + 1u64
+                    }
+                    push_hl(mut out, i, p, .String)
+                    prev_fn_kw = false
+                    i = p
+                    continue
+                }
+            }
+            // Rust macro name!
+            if l.rust_like && j < n && b[j] == '!' {
+                push_hl(mut out, i, j + 1u64, .Attr)
+                prev_fn_kw = false
+                i = j + 1u64
+                continue
+            }
+            if has_word(l.keywords, word, l.ignore_case) {
+                push_hl(mut out, i, j, .Keyword)
+                prev_fn_kw = has_word(l.fn_keywords, word, l.ignore_case)
+            } else if prev_fn_kw {
+                push_hl(mut out, i, j, .Function)
+                prev_fn_kw = false
+            } else if has_word(l.types, word, l.ignore_case) {
+                push_hl(mut out, i, j, .Type)
+                prev_fn_kw = false
+            } else if has_word(l.constants, word, l.ignore_case) {
+                push_hl(mut out, i, j, .Constant)
+                prev_fn_kw = false
+            } else if l.css && depth > 0i64 && next_non_space(b, j) is .Some(':') {
+                push_hl(mut out, i, j, .Property)
+                prev_fn_kw = false
+            } else if next_non_space(b, j) is .Some('(') {
+                push_hl(mut out, i, j, .Function)
+                prev_fn_kw = false
+            } else if is_all_caps_ident(word) {
+                push_hl(mut out, i, j, .Constant)
+                prev_fn_kw = false
+            } else if l.caps_are_types && c >= 'A' && c <= 'Z' {
+                push_hl(mut out, i, j, .Type)
+                prev_fn_kw = false
+            } else {
+                prev_fn_kw = false
+            }
+            i = j
+            continue
+        }
+        prev_fn_kw = false
+        i = i + 1u64
+    }
+}
+
+priv fn hl_diff(code: str, mut out: Vec<Highlight>) {
+    let b: [u8] = code
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let end = line_end(b, i)
+        if i < end {
+            let c = b[i]
+            if starts_at(b, i, b"+++") || starts_at(b, i, b"---") || starts_at(b, i, b"@@") || starts_at(b, i, b"diff ") || starts_at(b, i, b"index ") {
+                push_hl(mut out, i, end, .Meta)
+            } else if c == '+' {
+                push_hl(mut out, i, end, .Inserted)
+            } else if c == '-' {
+                push_hl(mut out, i, end, .Deleted)
+            }
+        }
+        i = if end < n { end + 1u64 } else { n }
+    }
+}
+
+priv const SH_KEYWORDS: str = "if then else elif fi for while until do done case esac in function select time coproc export local readonly declare typeset unset shift return exit break continue source eval exec trap"
+
+priv fn hl_shell(code: str, mut out: Vec<Highlight>) {
+    let b: [u8] = code
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == '\n' || c == ' ' || c == '\t' || c == '\r' {
+            i = i + 1u64
+            continue
+        }
+        if c == '#' && (i == 0u64 || b[i - 1u64] == ' ' || b[i - 1u64] == '\t' || b[i - 1u64] == '\n') {
+            let end = line_end(b, i)
+            push_hl(mut out, i, end, .Comment)
+            i = end
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let end = string_end(b, i, c, c == '"')
+            push_hl(mut out, i, end, .String)
+            i = end
+            continue
+        }
+        if c == '$' && i + 1u64 < n {
+            let j = i + 1u64
+            if b[j] == '{' {
+                while j < n && b[j] != '}' && b[j] != '\n' { j = j + 1u64 }
+                if j < n && b[j] == '}' { j = j + 1u64 }
+                push_hl(mut out, i, j, .Variable)
+                i = j
+                continue
+            } else if is_ident_start(b[j]) || is_ascii_digit(b[j]) || b[j] == '?' || b[j] == '@' || b[j] == '*' || b[j] == '#' {
+                j = j + 1u64
+                while j < n && is_ident(b[j]) { j = j + 1u64 }
+                push_hl(mut out, i, j, .Variable)
+                i = j
+                continue
+            }
+        }
+        if is_ident_start(c) {
+            let j = i + 1u64
+            while j < n && (is_ident(b[j]) || b[j] == '-') { j = j + 1u64 }
+            if has_word(SH_KEYWORDS, b[i..j], false) {
+                push_hl(mut out, i, j, .Keyword)
+            } else if j < n && b[j] == '=' {
+                push_hl(mut out, i, j, .Variable)
+            }
+            i = j
+            continue
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn hl_markup(code: str, mut out: Vec<Highlight>) {
+    let b: [u8] = code
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if starts_at(b, i, b"<!--") {
+            let end = block_comment_end(b, i + 4u64, "<!--", "-->", false)
+            push_hl(mut out, i, end, .Comment)
+            i = end
+            continue
+        }
+        if c == '<' && i + 1u64 < n {
+            let j = i + 1u64
+            if b[j] == '/' || b[j] == '!' || b[j] == '?' { j = j + 1u64 }
+            let ts = j
+            while j < n && (is_ascii_alnum(b[j]) || b[j] == '-' || b[j] == ':' || b[j] == '_') { j = j + 1u64 }
+            if j > ts { push_hl(mut out, ts, j, .Tag) }
+            while j < n && b[j] != '>' {
+                if b[j] == '"' || b[j] == '\'' {
+                    let end = string_end(b, j, b[j], true)
+                    push_hl(mut out, j, end, .String)
+                    j = end
+                } else if is_ident_start(b[j]) {
+                    let ks = j
+                    while j < n && (is_ident(b[j]) || b[j] == '-' || b[j] == ':') { j = j + 1u64 }
+                    push_hl(mut out, ks, j, .Property)
+                } else {
+                    j = j + 1u64
+                }
+            }
+            i = if j < n { j + 1u64 } else { n }
+            continue
+        }
+        if c == '&' {
+            let j = i + 1u64
+            while j < n && j - i < 12u64 && (is_ascii_alnum(b[j]) || b[j] == '#') { j = j + 1u64 }
+            if j < n && b[j] == ';' && j > i + 1u64 {
+                push_hl(mut out, i, j + 1u64, .Constant)
+                i = j + 1u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn hl_config(code: str, is_toml: bool, mut out: Vec<Highlight>) {
+    let b: [u8] = code
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let end = line_end(b, i)
+        let j = i
+        while j < end && (b[j] == ' ' || b[j] == '\t') { j = j + 1u64 }
+        if j < end {
+            let c = b[j]
+            if c == '#' || (!is_toml && c == ';') {
+                push_hl(mut out, j, end, .Comment)
+            } else if c == '[' {
+                let close = std.bytes.find_byte(b, j, end, ']')
+                let hend = if close < end { close + 1u64 } else { end }
+                push_hl(mut out, j, hend, .Tag)
+            } else {
+                // Find key before ':' or '='
+                let k = j
+                let sep: u8 = if is_toml { '=' } else { ':' }
+                while k < end && b[k] != sep && b[k] != '#' && b[k] != '=' && b[k] != ':' { k = k + 1u64 }
+                if k < end && (b[k] == ':' || b[k] == '=') {
+                    let kend = k
+                    while kend > j && (b[kend - 1u64] == ' ' || b[kend - 1u64] == '\t') { kend = kend - 1u64 }
+                    push_hl(mut out, j, kend, .Property)
+                    let v = k + 1u64
+                    while v < end && (b[v] == ' ' || b[v] == '\t') { v = v + 1u64 }
+                    if v < end {
+                        let vc = b[v]
+                        if vc == '"' || vc == '\'' {
+                            let se = string_end(b, v, vc, true)
+                            let clamped = if se > end { end } else { se }
+                            push_hl(mut out, v, clamped, .String)
+                        } else if vc == '#' {
+                            push_hl(mut out, v, end, .Comment)
+                        } else if is_ascii_digit(vc) || (vc == '-' && v + 1u64 < end && is_ascii_digit(b[v + 1u64])) {
+                            let ne = number_end(b, if vc == '-' { v + 1u64 } else { v })
+                            push_hl(mut out, v, if ne > end { end } else { ne }, .Number)
+                        } else {
+                            let vs = v
+                            let ve = v
+                            while ve < end && b[ve] != ' ' && b[ve] != '\t' && b[ve] != '#' { ve = ve + 1u64 }
+                            let w = b[vs..ve]
+                            if has_word("true false null yes no on off", w, true) {
+                                push_hl(mut out, vs, ve, .Constant)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = if end < n { end + 1u64 } else { n }
+    }
+}
+
+pub fn highlight(lang: str, code: str) -> Vec<Highlight> {
+    let out: Vec<Highlight> = Vec.new<Highlight>()
+    if lang.is_empty() || code.is_empty() { return out }
+    let low = ascii_lower_str(lang)
+    match low {
+        "diff" | "patch" => hl_diff(code, mut out),
+        "sh" | "bash" | "shell" | "zsh" | "fish" | "ksh" | "console" | "shellsession" | "terminal" => hl_shell(code, mut out),
+        "html" | "xml" | "svg" | "xhtml" | "vue" | "plist" => hl_markup(code, mut out),
+        "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "properties" | "editorconfig" | "gitconfig" | "desktop" => hl_config(code, low == "toml", mut out),
+        _ => {
+            if lookup_lang(low) is .Some(def) {
+                hl_generic(code, def, mut out)
+            }
+        }
+    }
+    out
+}

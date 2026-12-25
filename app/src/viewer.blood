@@ -1,0 +1,2786 @@
+namespace mdeditor
+
+pub fn settings_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return .Some("${xdg}/mdeditor/settings.json")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return .Some("${home}/.config/mdeditor/settings.json")
+    }
+    .None
+}
+
+pub fn load_preferences() -> mdcore.Preferences needs { std.sys.Env, std.sys.Fs } {
+    if settings_path() is .Some(p) {
+        let txt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+        if txt is .Some(s) {
+            return mdcore.Preferences.from_json(s)
+        }
+    }
+    mdcore.Preferences.default()
+}
+
+pub fn save_preferences(prefs: mdcore.Preferences) -> bool needs { std.sys.Env, std.sys.Fs, HostFfi } {
+    let .Some(p) = settings_path() else { return false }
+    let parent: Option<str> = try { .Some(std.path.parent(p)?) } catch { _ => .None }
+    if parent is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    }
+    let json = prefs.to_json()
+    let jb: [u8] = json
+    HostFfi.atomic_write(p, jb, 0u64) == 1u64
+}
+
+pub fn apply_fonts(host: u64, prefs: mdcore.Preferences) needs { std.sys.Env, HostFfi } {
+    let ui_font = if prefs.ui_font is .Some(f) && !f.is_empty() {
+        f
+    } else if std.sys.Env.var("MDVIEW_FONT") is .Some(ef) && !ef.is_empty() {
+        ef
+    } else {
+        "Sans"
+    }
+    let mono_font = if prefs.mono_font is .Some(f) && !f.is_empty() {
+        f
+    } else if std.sys.Env.var("MDVIEW_MONO_FONT") is .Some(ef) && !ef.is_empty() {
+        ef
+    } else {
+        "Monospace"
+    }
+    HostFfi.set_fonts(host, ui_font, mono_font)
+}
+
+priv fn file_basename(path: str) -> str {
+    let b: [u8] = path
+    let last: Option<u64> = .None
+    for i in 0u64..b.len() {
+        if b[i] == '/' { last = .Some(i) }
+    }
+    if last is .Some(sl) && sl + 1u64 < b.len() {
+        path[sl + 1u64..b.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn file_parent_dir(path: str) -> str {
+    try { std.path.parent(path)? } catch { _ => "." }
+}
+
+/// Build formatted error Markdown matching `mdeditor-rs`: `# Could not open file\n\n\`path\`\n\n> err\n`.
+priv fn error_markdown(path: str, err: str) -> str {
+    "# Could not open file\n\n`${path}`\n\n> ${err}\n"
+}
+
+/// Read file bytes and decode UTF-8 lossily (matching `mdeditor-rs` `from_utf8_lossy`).
+priv fn read_file_lossy(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+    } catch {
+        std.sys.IoError { .. } => .Err("Unable to read file"),
+    }
+}
+
+pub fn load_tab_from_path(id: u64, raw_path: str) -> Tab needs { std.sys.Fs, HostFfi } {
+    let norm = host_realpath_str(raw_path)
+    let st = host_stat(norm)
+    let title = file_basename(norm)
+    let base_dir = file_parent_dir(norm)
+    match read_file_lossy(norm) {
+        .Ok(text) => {
+            let doc = mdcore.parse_editor(text)
+            let rows = mdcore.Rows.from_document(doc)
+            Tab {
+                id, path: .Some(move norm), base_dir, title,
+                raw_preview: move text, buf: .None,
+                doc: move doc, rows: move rows,
+                row_heights: Vec.new<f64>(), row_y: Vec.new<f64>(), content_h: 0.0,
+                mode: .Preview, scroll_y: 0.0, scroll_x: 0.0,
+                saved_preview_scroll: 0.0, saved_source_scroll: 0.0,
+                motion: mdcore.ScrollMotion.idle(), caret: 0u64, anchor: 0u64, reveal_caret: false,
+                live: .None, doc_sel: .None, vim: mdcore.VimState.new(),
+                mtime_ns: st.mtime_ns, file_size: st.size,
+                error_msg: .None, notice: .None,
+                copied_code_block: .None, copied_code_until_ms: 0.0,
+                code_scroll_x: Map.new<u64, f64>(),
+            }
+        }
+        .Err(err) => {
+            let emd = error_markdown(norm, err)
+            let doc = mdcore.parse_editor(emd)
+            let rows = mdcore.Rows.from_document(doc)
+            Tab {
+                id, path: .Some(move norm), base_dir, title,
+                raw_preview: "", buf: .None,
+                doc: move doc, rows: move rows,
+                row_heights: Vec.new<f64>(), row_y: Vec.new<f64>(), content_h: 0.0,
+                mode: .Preview, scroll_y: 0.0, scroll_x: 0.0,
+                saved_preview_scroll: 0.0, saved_source_scroll: 0.0,
+                motion: mdcore.ScrollMotion.idle(), caret: 0u64, anchor: 0u64, reveal_caret: false,
+                live: .None, doc_sel: .None, vim: mdcore.VimState.new(),
+                mtime_ns: 0u64, file_size: 0u64,
+                error_msg: .Some(move err), notice: .None,
+                copied_code_block: .None, copied_code_until_ms: 0.0,
+                code_scroll_x: Map.new<u64, f64>(),
+            }
+        }
+    }
+}
+
+/// Rust parity: `Ctrl+N` creates `"Untitled.md"` already in live Preview at byte 0!
+pub fn new_draft_tab(id: u64, cwd: str) -> Tab {
+    let doc = mdcore.Document.empty()
+    let rows = mdcore.Rows.from_document(doc)
+    Tab {
+        id, path: .None, base_dir: cwd.clone(), title: "Untitled.md",
+        raw_preview: "", buf: .Some(mdcore.Buffer.empty()),
+        doc: move doc, rows: move rows,
+        row_heights: Vec.new<f64>(), row_y: Vec.new<f64>(), content_h: 0.0,
+        mode: .Preview, scroll_y: 0.0, scroll_x: 0.0,
+        saved_preview_scroll: 0.0, saved_source_scroll: 0.0,
+        motion: mdcore.ScrollMotion.idle(), caret: 0u64, anchor: 0u64, reveal_caret: false,
+        live: .Some(LiveEdit {
+            row: 0u64, block: 0u64, src_start: 0u64, src_end: 0u64,
+            in_code_fence: false, list_prefix_len: 0u64, trailing: false,
+            table_cell: .None, grid_sel: .None,
+        }),
+        doc_sel: .None, vim: mdcore.VimState.new(),
+        mtime_ns: 0u64, file_size: 0u64,
+        error_msg: .None, notice: .None,
+        copied_code_block: .None, copied_code_until_ms: 0.0,
+        code_scroll_x: Map.new<u64, f64>(),
+    }
+}
+
+/// Exact Rust window title: `"{title} — mdeditor"` (NO `"• "` prefix!).
+pub fn update_window_title(v: Viewer) needs { HostFfi } {
+    if v.tabs.items.is_empty() {
+        HostFfi.set_title(v.host, "mdeditor")
+        return
+    }
+    let t = v.tabs.items[v.tabs.active]
+    HostFfi.set_title(v.host, "${t.title} — mdeditor")
+}
+
+pub fn show_notice(mut v: Viewer, msg: str) {
+    if v.tabs.items.len() > 0u64 {
+        v.tabs.items[v.tabs.active].notice = .Some(msg.clone())
+    }
+    v.needs_redraw = true
+}
+
+/// Lazily materialize `Buffer` on first edit or switch to Source (with stale-on-disk refresh!).
+priv fn ensure_buffer(mut tab: Tab) needs { std.sys.Fs, HostFfi } {
+    if tab.buf.is_none() {
+        if tab.path is .Some(p) {
+            let st = host_stat(p)
+            if st.exists && !st.is_dir && (st.mtime_ns != tab.mtime_ns || st.size != tab.file_size) {
+                if read_file_lossy(p) is .Ok(fresh) {
+                    let nd = mdcore.parse_editor(fresh)
+                    let nr = mdcore.Rows.from_document(nd)
+                    tab.raw_preview = fresh.clone()
+                    tab.doc = move nd
+                    tab.rows = move nr
+                    tab.row_heights.clear()
+                    tab.row_y.clear()
+                    tab.mtime_ns = st.mtime_ns
+                    tab.file_size = st.size
+                }
+            }
+        }
+        tab.buf = .Some(mdcore.Buffer.from_text(tab.raw_preview))
+    }
+}
+
+priv fn current_top_row(tab: Tab) -> u64 {
+    let n = tab.row_y.len()
+    if n == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tab.row_y[mid] <= tab.scroll_y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn active_vp_top(v: Viewer) -> f64 {
+    if v.tabs.items.len() > 0u64 && v.tabs.items[v.tabs.active].notice.is_some() {
+        TOOLBAR_H + 28.0
+    } else {
+        TOOLBAR_H
+    }
+}
+
+priv fn clamp_scroll(mut v: Viewer, ti: u64) needs { HostFfi } {
+    if ti >= v.tabs.items.len() { return }
+    let vp_h = HostFfi.height(v.host).to_f64() - active_vp_top(v)
+    let max_y = v.tabs.items[ti].content_h - vp_h
+    if max_y < 0.0 { max_y = 0.0 }
+    if v.tabs.items[ti].scroll_y < 0.0 { v.tabs.items[ti].scroll_y = 0.0 }
+    if v.tabs.items[ti].scroll_y > max_y { v.tabs.items[ti].scroll_y = max_y }
+}
+
+/// Reparse a tab's buffer into `Document` + `Rows`, preserving scroll position via `remap_row`!
+priv fn reparse_tab(mut tab: Tab, zoom: f64) {
+    let text = tab.source_text()
+    let new_doc = mdcore.parse_editor(text)
+    let new_rows = mdcore.Rows.from_document(new_doc)
+    let old_top = current_top_row(tab)
+    let old_offset = if old_top < tab.row_y.len() { tab.scroll_y - tab.row_y[old_top] } else { 0.0 }
+    let (mapped_row, _) = mdcore.remap_row(tab.doc, tab.rows, new_doc, new_rows, old_top)
+    tab.doc = move new_doc
+    tab.rows = move new_rows
+    tab.row_heights.clear()
+    tab.row_y.clear()
+    if mapped_row > 0u64 {
+        let ny = CONTENT_PAD_TOP + mapped_row.to_f64() * (36.0 * zoom) + old_offset
+        tab.scroll_y = if ny > 0.0 { ny } else { 0.0 }
+    }
+}
+
+/// Extract inner code body byte range `[body_start, body_end]` stripping opening/closing fence lines!
+priv fn code_block_body_range(buf: mdcore.Buffer, blk_start: u64, blk_end: u64) -> (u64, u64, bool) {
+    let first_ln = buf.line_at_offset(buf.clamp_boundary(blk_start))
+    let last_ln = buf.line_at_offset(buf.clamp_boundary(if blk_end > 0u64 { blk_end - 1u64 } else { 0u64 }))
+    let open_line = buf.line_text(first_ln).trim()
+    let is_fenced = open_line.starts_with("```") || open_line.starts_with("~~~")
+    if !is_fenced {
+        return (buf.clamp_boundary(blk_start), buf.clamp_boundary(blk_end), false)
+    }
+    let body_first = first_ln + 1u64
+    let close_line = buf.line_text(last_ln).trim()
+    let has_close = last_ln > first_ln && (close_line.starts_with("```") || close_line.starts_with("~~~"))
+    let body_last = if has_close { last_ln - 1u64 } else { last_ln }
+    if body_first > body_last {
+        // Empty fenced code block (e.g. ```\n```) -> VirtualLine.EmptyBody!
+        let at = buf.line_start(last_ln)
+        return (at, at, true)
+    }
+    let st = buf.line_start(body_first)
+    let en = buf.line_end(body_last)
+    (st, en, false)
+}
+
+/// Activate live Preview editing on the row containing buffer byte offset `at` (seamless row-to-row transitions!).
+priv fn activate_live_at(mut tab: Tab, at: u64) {
+    let .Some(buf) = tab.buf else { return }
+    let pos = buf.clamp_boundary(at)
+    let n_rows = tab.rows.items.len()
+    if n_rows == 0u64 {
+        tab.live = .Some(LiveEdit {
+            row: 0u64, block: 0u64, src_start: 0u64, src_end: buf.text.len(),
+            in_code_fence: false, list_prefix_len: 0u64, trailing: false,
+            table_cell: .None, grid_sel: .None,
+        })
+        return
+    }
+    // Find best matching row whose block range covers `pos`
+    let best_ri: u64 = 0u64
+    for ri in 0u64..n_rows {
+        let bi = tab.rows.items[ri].block_index()
+        let st = if bi < tab.doc.starts.len() { tab.doc.starts[bi] } else { 0u64 }
+        let en = if bi < tab.doc.ends.len() { tab.doc.ends[bi] } else { st }
+        if pos >= st && pos <= en {
+            best_ri = ri
+            // Refine for ListItem / QuoteChild / TableRow
+            match tab.rows.items[ri] {
+                .ListItem { block, item, .. } => {
+                    if block < tab.doc.children.len() && item < tab.doc.children[block].len() {
+                        if pos >= tab.doc.children[block][item] { best_ri = ri }
+                    }
+                }
+                .QuoteChild { block, child, .. } => {
+                    if block < tab.doc.children.len() && child < tab.doc.children[block].len() {
+                        if pos >= tab.doc.children[block][child] { best_ri = ri }
+                    }
+                }
+                _ => (),
+            }
+        } else if pos > en {
+            best_ri = ri
+        }
+    }
+
+    let rk = tab.rows.items[best_ri]
+    let bi = rk.block_index()
+    let blk_st = if bi < tab.doc.starts.len() { tab.doc.starts[bi] } else { 0u64 }
+    let blk_en = if bi < tab.doc.ends.len() { tab.doc.ends[bi] } else { blk_st }
+    let in_code = bi < tab.doc.blocks.len() && tab.doc.blocks[bi] is .Code { .. }
+
+    if in_code {
+        let (cst, cen, is_empty) = code_block_body_range(buf, blk_st, blk_en)
+        if is_empty {
+            if std.mem.replace(mut tab.buf, .None) is .Some(b) {
+                b.vline = .EmptyBody { at: cst }
+                tab.buf = .Some(move b)
+            }
+        }
+        tab.live = .Some(LiveEdit {
+            row: best_ri, block: bi, src_start: cst, src_end: cen,
+            in_code_fence: true, list_prefix_len: 0u64, trailing: false,
+            table_cell: .None, grid_sel: .None,
+        })
+        if tab.caret < cst { tab.caret = cst; tab.anchor = cst }
+        if tab.caret > cen { tab.caret = cen; tab.anchor = cen }
+        return
+    }
+
+    // Refine row source range for single list item / quote child
+    let st = blk_st
+    let en = blk_en
+    let list_pref: u64 = 0u64
+    match rk {
+        .ListItem { block, item, .. } => {
+            if block < tab.doc.children.len() && item < tab.doc.children[block].len() {
+                st = tab.doc.children[block][item]
+                if item + 1u64 < tab.doc.children[block].len() {
+                    let nxt = tab.doc.children[block][item + 1u64]
+                    en = if nxt > 0u64 { nxt - 1u64 } else { nxt }
+                }
+                let ltxt = buf.line_text(buf.line_at_offset(st))
+                let (ql, _) = mdcore.quote_prefix(ltxt)
+                if mdcore.parse_list_marker(ltxt[ql..ltxt.len()].clone()) is .Some(lm) {
+                    list_pref = ql + lm.1
+                }
+            }
+        }
+        .QuoteChild { block, child, .. } => {
+            if block < tab.doc.children.len() && child < tab.doc.children[block].len() {
+                st = tab.doc.children[block][child]
+                if child + 1u64 < tab.doc.children[block].len() {
+                    let nxt = tab.doc.children[block][child + 1u64]
+                    en = if nxt > 0u64 { nxt - 1u64 } else { nxt }
+                }
+            }
+        }
+        _ => (),
+    }
+    let cst = buf.clamp_boundary(st)
+    let cen = buf.clamp_boundary(if en > cst { en } else { buf.line_end(buf.line_at_offset(cst)) })
+    tab.live = .Some(LiveEdit {
+        row: best_ri, block: bi, src_start: cst, src_end: cen,
+        in_code_fence: false, list_prefix_len: list_pref, trailing: false,
+        table_cell: .None, grid_sel: .None,
+    })
+}
+
+/// Sync live Preview state after an edit or cursor movement (seamlessly reparses on structural breaks / row exits!).
+priv fn sync_live_after_step(mut tab: Tab, delta: i64, edited: bool, zoom: f64) {
+    if !(tab.mode is .Preview) { return }
+    let .Some(lv) = tab.live else { return }
+    if lv.table_cell.is_some() { return }
+    let .Some(buf) = tab.buf else { return }
+
+    let new_end = if lv.src_end.to_i64() + delta >= lv.src_start.to_i64() {
+        (lv.src_end.to_i64() + delta).to_u64()
+    } else {
+        lv.src_start
+    }
+    let caret = tab.caret
+    let left_range = caret < lv.src_start || caret > new_end
+    let line_txt = buf.line_text(buf.line_at_offset(caret))
+    let hit_dash_rule = edited && mdcore.is_dash_rule(line_txt)
+    let structural = edited && (buf.last_touched_newline || hit_dash_rule || lv.trailing || new_end == lv.src_start)
+
+    if left_range || structural {
+        reparse_tab(mut tab, zoom)
+        activate_live_at(mut tab, caret)
+    } else {
+        tab.live = .Some(LiveEdit { src_end: new_end, ..lv })
+    }
+    tab.reveal_caret = true
+}
+
+pub fn open_or_activate_path(mut v: Viewer, raw_path: str, skip_dirs: bool) needs { std.sys.Fs, HostFfi } {
+    let norm = host_realpath_str(raw_path)
+    if skip_dirs {
+        let st = host_stat(norm)
+        if st.exists && st.is_dir { return }
+    }
+    for i in 0u64..v.tabs.items.len() {
+        if v.tabs.items[i].path == .Some(norm.clone()) {
+            v.tabs.active = i
+            v.completion = .None
+            v.context_menu = .None
+            update_window_title(v)
+            v.needs_redraw = true
+            return
+        }
+    }
+    let id = v.next_tab_id
+    v.next_tab_id = v.next_tab_id + 1u64
+    let tab = load_tab_from_path(id, norm)
+    v.last_open_dir = tab.base_dir.clone()
+    let _ = v.tabs.push(move tab)
+    v.completion = .None
+    v.context_menu = .None
+    update_window_title(v)
+    v.needs_redraw = true
+}
+
+pub fn toggle_mode(mut v: Viewer) needs { std.sys.Fs, HostFfi } {
+    if v.tabs.items.is_empty() { return }
+    let ti = v.tabs.active
+    v.tabs.items[ti].motion.stop()
+    v.completion = .None
+    v.context_menu = .None
+    let zoom = v.prefs.zoom_scale()
+    let line_h = 24.0 * zoom
+
+    match v.tabs.items[ti].mode {
+        .Preview => {
+            ensure_buffer(mut v.tabs.items[ti])
+            v.tabs.items[ti].saved_preview_scroll = v.tabs.items[ti].scroll_y
+            let top_row = current_top_row(v.tabs.items[ti])
+            if v.tabs.items[ti].buf is .Some(b) {
+                let src_ln = mdcore.preview_row_to_source_line(v.tabs.items[ti].doc, v.tabs.items[ti].rows, b, top_row)
+                v.tabs.items[ti].scroll_y = src_ln.to_f64() * line_h
+            }
+            v.tabs.items[ti].live = .None
+            v.tabs.items[ti].mode = .Source
+        }
+        .Source => {
+            v.tabs.items[ti].saved_source_scroll = v.tabs.items[ti].scroll_y
+            // Rust parity: toggling Source -> Preview resets Vim Visual/Insert/pending state!
+            v.tabs.items[ti].vim.reset_to_normal()
+            let top_ln = if v.tabs.items[ti].scroll_y > 0.0 { (v.tabs.items[ti].scroll_y / line_h).to_u64() } else { 0u64 }
+            reparse_tab(mut v.tabs.items[ti], zoom)
+            if v.tabs.items[ti].buf is .Some(b) {
+                let target_row = mdcore.source_line_to_preview_row(v.tabs.items[ti].doc, v.tabs.items[ti].rows, b, top_ln)
+                v.tabs.items[ti].scroll_y = CONTENT_PAD_TOP + target_row.to_f64() * 36.0 * zoom
+            }
+            v.tabs.items[ti].mode = .Preview
+        }
+    }
+    v.needs_redraw = true
+}
+
+priv fn save_tab_to(mut v: Viewer, ti: u64, target_path: str, no_clobber: bool) -> bool needs { std.sys.Fs, HostFfi } {
+    if ti >= v.tabs.items.len() { return false }
+    // Clean tab with existing path is a no-op on regular Save
+    if !no_clobber && v.tabs.items[ti].path == .Some(target_path.clone()) && !v.tabs.items[ti].is_dirty() {
+        return true
+    }
+    // Conflict check on regular Save
+    if !no_clobber && v.tabs.items[ti].path == .Some(target_path.clone()) {
+        if v.tabs.items[ti].buf is .Some(b) {
+            if read_file_lossy(target_path) is .Ok(disk_txt) && disk_txt != b.saved_text {
+                let msg = "File changed on disk. Use Save As to keep both copies."
+                v.tabs.items[ti].notice = .Some(msg.clone())
+                if v.dirty_prompt_tab.is_some() { v.dirty_prompt_error = .Some(move msg) }
+                v.needs_redraw = true
+                return false
+            }
+        }
+    }
+    let text = v.tabs.items[ti].source_text()
+    let tb: [u8] = text
+    let res = HostFfi.atomic_write(target_path, tb, if no_clobber { 1u64 } else { 0u64 })
+    if res == 3u64 {
+        let msg = "Cannot replace this file. Use Save As."
+        v.tabs.items[ti].notice = .Some(msg.clone())
+        if v.dirty_prompt_tab.is_some() { v.dirty_prompt_error = .Some(move msg) }
+        v.needs_redraw = true
+        return false
+    }
+    if res == 2u64 {
+        let msg = "Save As requires a new filename (file already exists)."
+        v.tabs.items[ti].notice = .Some(msg.clone())
+        if v.dirty_prompt_tab.is_some() { v.dirty_prompt_error = .Some(move msg) }
+        v.needs_redraw = true
+        return false
+    }
+    if res == 0u64 {
+        let msg = "Failed to save ${target_path}"
+        v.tabs.items[ti].notice = .Some(msg.clone())
+        if v.dirty_prompt_tab.is_some() { v.dirty_prompt_error = .Some(move msg) }
+        v.needs_redraw = true
+        return false
+    }
+    let norm = host_realpath_str(target_path)
+    let st = host_stat(norm)
+    v.tabs.items[ti].path = .Some(norm.clone())
+    v.tabs.items[ti].base_dir = file_parent_dir(norm)
+    v.tabs.items[ti].title = file_basename(norm)
+    v.tabs.items[ti].raw_preview = text
+    v.tabs.items[ti].mtime_ns = st.mtime_ns
+    v.tabs.items[ti].file_size = st.size
+    v.tabs.items[ti].notice = .None
+    v.dirty_prompt_error = .None
+    if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+        b.mark_saved()
+        v.tabs.items[ti].buf = .Some(move b)
+    }
+    update_window_title(v)
+    v.needs_redraw = true
+    true
+}
+
+pub fn action_save(mut v: Viewer, save_as: bool) needs { std.sys.Fs, HostFfi } {
+    if v.tabs.items.is_empty() { return }
+    let ti = v.tabs.active
+    if !save_as {
+        let existing_path = v.tabs.items[ti].path.clone()
+        if existing_path is .Some(p) {
+            let ok = save_tab_to(mut v, ti, p, false)
+            if ok {
+                v.dirty_prompt_tab = .None
+                resume_pending_close(mut v)
+            }
+            return
+        }
+    }
+    v.save_dialog_tab_id = .Some(v.tabs.items[ti].id)
+    let dir = v.tabs.items[ti].base_dir.clone()
+    let def_name = v.tabs.items[ti].title.clone()
+    HostFfi.dialog_save(v.host, dir, def_name)
+}
+
+priv fn find_next_dirty_tab(v: Viewer) -> Option<u64> {
+    for t in v.tabs.items {
+        if t.is_dirty() { return .Some(t.id) }
+    }
+    .None
+}
+
+pub fn resume_pending_close(mut v: Viewer) needs { HostFfi } {
+    match v.pending_close {
+        .None => (),
+        .CloseTab { tab_id } => {
+            v.pending_close = .None
+            for i in 0u64..v.tabs.items.len() {
+                if v.tabs.items[i].id == tab_id {
+                    let _ = v.tabs.close(i)
+                    // Rust parity: closing last tab leaves 0 tabs open (shows empty state!)
+                    update_window_title(v)
+                    v.needs_redraw = true
+                    return
+                }
+            }
+        }
+        .CloseWindow | .Quit => {
+            if find_next_dirty_tab(v) is .Some(tid) {
+                for i in 0u64..v.tabs.items.len() {
+                    if v.tabs.items[i].id == tid { v.tabs.active = i; break }
+                }
+                v.dirty_prompt_tab = .Some(tid)
+                v.dirty_prompt_error = .None
+                v.needs_redraw = true
+            } else {
+                v.pending_close = .None
+                v.should_quit = true
+            }
+        }
+    }
+}
+
+pub fn request_close_tab(mut v: Viewer, idx: u64) needs { HostFfi } {
+    if idx >= v.tabs.items.len() { return }
+    if v.tabs.items[idx].is_dirty() {
+        v.tabs.active = idx
+        v.dirty_prompt_tab = .Some(v.tabs.items[idx].id)
+        v.dirty_prompt_error = .None
+        v.pending_close = .CloseTab { tab_id: v.tabs.items[idx].id }
+        v.needs_redraw = true
+        return
+    }
+    let _ = v.tabs.close(idx)
+    v.completion = .None
+    v.context_menu = .None
+    // Rust parity: closing last tab returns to centered empty state (does NOT quit!)
+    update_window_title(v)
+    v.needs_redraw = true
+}
+
+pub fn request_quit(mut v: Viewer) needs { HostFfi } {
+    v.pending_close = .Quit
+    resume_pending_close(mut v)
+}
+
+/// Explicit or live reload: NEVER overwrites dirty unsaved edits; updates scroll via `remap_row`!
+pub fn reload_active_tab(mut v: Viewer, explicit: bool) needs { std.sys.Fs, HostFfi } {
+    if v.tabs.items.is_empty() { return }
+    let ti = v.tabs.active
+    // Rust parity: NEVER discard unsaved edits on Reload!
+    if v.tabs.items[ti].is_dirty() { return }
+    let .Some(p) = v.tabs.items[ti].path else { return }
+    let st = host_stat(p)
+    let zoom = v.prefs.zoom_scale()
+    match read_file_lossy(p) {
+        .Ok(text) => {
+            let new_doc = mdcore.parse_editor(text)
+            let new_rows = mdcore.Rows.from_document(new_doc)
+            let top_row = current_top_row(v.tabs.items[ti])
+            let old_off = if top_row < v.tabs.items[ti].row_y.len() { v.tabs.items[ti].scroll_y - v.tabs.items[ti].row_y[top_row] } else { 0.0 }
+            let (mapped_row, _) = mdcore.remap_row(v.tabs.items[ti].doc, v.tabs.items[ti].rows, new_doc, new_rows, top_row)
+            v.tabs.items[ti].raw_preview = text.clone()
+            if v.tabs.items[ti].buf.is_some() {
+                v.tabs.items[ti].buf = .Some(mdcore.Buffer.from_text(text))
+            }
+            v.tabs.items[ti].doc = move new_doc
+            v.tabs.items[ti].rows = move new_rows
+            v.tabs.items[ti].row_heights.clear()
+            v.tabs.items[ti].row_y.clear()
+            if mapped_row > 0u64 {
+                let ny = CONTENT_PAD_TOP + mapped_row.to_f64() * (36.0 * zoom) + old_off
+                v.tabs.items[ti].scroll_y = if ny > 0.0 { ny } else { 0.0 }
+            }
+            v.tabs.items[ti].doc_sel = .None
+            v.tabs.items[ti].live = .None
+            v.tabs.items[ti].mtime_ns = st.mtime_ns
+            v.tabs.items[ti].file_size = st.size
+            v.tabs.items[ti].error_msg = .None
+            v.graphics.forget_local_images(v.host, explicit)
+            v.needs_redraw = true
+        }
+        .Err(err) => {
+            // Explicit reload on deleted file shows `# Could not open file` doc; live poll keeps last content!
+            if explicit {
+                let emd = error_markdown(p, err)
+                let new_doc = mdcore.parse_editor(emd)
+                let new_rows = mdcore.Rows.from_document(new_doc)
+                v.tabs.items[ti].doc = move new_doc
+                v.tabs.items[ti].rows = move new_rows
+                v.tabs.items[ti].row_heights.clear()
+                v.tabs.items[ti].row_y.clear()
+                v.tabs.items[ti].error_msg = .Some(move err)
+                v.needs_redraw = true
+            }
+        }
+    }
+}
+
+/// 750ms live-reload check for clean Preview tabs without focused editing.
+pub fn poll_live_reload(mut v: Viewer, now_ms: f64) needs { std.sys.Fs, HostFfi } {
+    if now_ms - v.last_poll_mtime_ms < 750.0 { return }
+    v.last_poll_mtime_ms = now_ms
+    for ti in 0u64..v.tabs.items.len() {
+        if !(v.tabs.items[ti].mode is .Preview) { continue }
+        if v.tabs.items[ti].live.is_some() || v.tabs.items[ti].is_dirty() { continue }
+        if v.tabs.items[ti].path is .Some(p) {
+            let st = host_stat(p)
+            if st.exists && !st.is_dir && (st.mtime_ns != v.tabs.items[ti].mtime_ns || st.size != v.tabs.items[ti].file_size) {
+                let prev = v.tabs.active
+                v.tabs.active = ti
+                reload_active_tab(mut v, false)
+                v.tabs.active = prev
+            }
+        }
+    }
+}
+
+priv fn refresh_completion(mut v: Viewer) needs { std.sys.Fs } {
+    if v.tabs.items.is_empty() { v.completion = .None; return }
+    let ti = v.tabs.active
+    if v.tabs.items[ti].path.is_none() { v.completion = .None; return }
+    if v.tabs.items[ti].anchor != v.tabs.items[ti].caret { v.completion = .None; return }
+    let .Some(buf) = v.tabs.items[ti].buf else { v.completion = .None; return }
+    let ln = buf.line_at_offset(v.tabs.items[ti].caret)
+    let lstart = buf.line_start(ln)
+    if lstart > 0u64 && mdcore.ends_in_code_block(buf.text[0u64..lstart].clone()) {
+        v.completion = .None
+        return
+    }
+    let col = if v.tabs.items[ti].caret >= lstart { v.tabs.items[ti].caret - lstart } else { 0u64 }
+    let lt = buf.line_text(ln)
+    if mdcore.detect_image_completion(lt, col) is .Some(trig) {
+        let dir = if trig.dir_rel.is_empty() {
+            v.tabs.items[ti].base_dir.clone()
+        } else {
+            std.path.join(v.tabs.items[ti].base_dir, trig.dir_rel)
+        }
+        let entries_res: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+        if entries_res is .Some(dents) {
+            let items: Vec<mdcore.CompletionItem> = Vec.new<mdcore.CompletionItem>()
+            for de in dents {
+                items.push(mdcore.CompletionItem { name: de.name.clone(), is_dir: de.kind is .Dir })
+            }
+            let filtered = mdcore.filter_completions(items.view_of(), trig.filter)
+            if filtered.len() > 0u64 {
+                let old_x = if v.completion is .Some(c) { c.x } else { 120.0 }
+                let old_y = if v.completion is .Some(c) { c.y } else { 120.0 }
+                v.completion = .Some(CompletionPopup {
+                    items: move filtered,
+                    selected: 0u64,
+                    line_start: lstart,
+                    path_start: trig.path_start,
+                    replace_end: trig.replace_end,
+                    dir_rel: trig.dir_rel,
+                    x: old_x,
+                    y: old_y,
+                })
+                return
+            }
+        }
+    }
+    v.completion = .None
+}
+
+priv fn accept_completion(mut v: Viewer, choice_idx: u64) needs { std.sys.Fs, HostFfi } {
+    if v.tabs.items.is_empty() { return }
+    let ti = v.tabs.active
+    let .Some(comp) = v.completion else { return }
+    if choice_idx >= comp.items.len() { v.completion = .None; return }
+    let chosen = comp.items[choice_idx]
+    let encoded = mdcore.encode_image_path(chosen.name)
+    let ins = if chosen.is_dir { "${comp.dir_rel}${encoded}/" } else { "${comp.dir_rel}${encoded}" }
+    let rep_start = comp.line_start + comp.path_start
+    let rep_end = comp.line_start + comp.replace_end
+    if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+        let old_len = b.text.len()
+        let after = b.edit(rep_start, rep_end, ins, v.tabs.items[ti].caret, false)
+        let delta = b.text.len().to_i64() - old_len.to_i64()
+        v.tabs.items[ti].caret = after
+        v.tabs.items[ti].anchor = after
+        v.tabs.items[ti].buf = .Some(move b)
+        sync_live_after_step(mut v.tabs.items[ti], delta, true, v.prefs.zoom_scale())
+    }
+    if chosen.is_dir {
+        refresh_completion(mut v)
+    } else {
+        v.completion = .None
+    }
+    update_window_title(v)
+    v.needs_redraw = true
+}
+
+priv fn follow_link(mut v: Viewer, target: mdcore.Link) needs { std.sys.Fs, HostFfi } {
+    if v.tabs.items.is_empty() { return }
+    let ti = v.tabs.active
+    match target {
+        .Footnote(lbl) => {
+            if mdcore.footnote_place(v.tabs.items[ti].doc, lbl) is .Some(place) {
+                let row = v.tabs.items[ti].rows.row_for_place(place)
+                ensure_row_layout(mut v, ti, HostFfi.width(v.host).to_f64())
+                if row < v.tabs.items[ti].row_y.len() {
+                    v.tabs.items[ti].scroll_y = v.tabs.items[ti].row_y[row]
+                    clamp_scroll(mut v, ti)
+                    v.needs_redraw = true
+                }
+            }
+        }
+        .Url(raw) => {
+            match mdcore.classify_link(raw, v.tabs.items[ti].base_dir) {
+                .Anchor { slug } => {
+                    if mdcore.heading_place(v.tabs.items[ti].doc, slug) is .Some(place) {
+                        let row = v.tabs.items[ti].rows.row_for_place(place)
+                        ensure_row_layout(mut v, ti, HostFfi.width(v.host).to_f64())
+                        if row < v.tabs.items[ti].row_y.len() {
+                            v.tabs.items[ti].scroll_y = v.tabs.items[ti].row_y[row]
+                            clamp_scroll(mut v, ti)
+                            v.needs_redraw = true
+                        }
+                    }
+                }
+                .MarkdownFile { path, anchor } => {
+                    open_or_activate_path(mut v, path, true)
+                    if anchor is .Some(slug) {
+                        let nti = v.tabs.active
+                        if mdcore.heading_place(v.tabs.items[nti].doc, slug) is .Some(place) {
+                            let row = v.tabs.items[nti].rows.row_for_place(place)
+                            ensure_row_layout(mut v, nti, HostFfi.width(v.host).to_f64())
+                            if row < v.tabs.items[nti].row_y.len() {
+                                v.tabs.items[nti].scroll_y = v.tabs.items[nti].row_y[row]
+                                clamp_scroll(mut v, nti)
+                            }
+                        }
+                    }
+                }
+                .ExternalUrl { url } => HostFfi.open_url(url),
+                .LocalFile { path } => HostFfi.open_url(mdcore.file_url(path)),
+            }
+        }
+    }
+}
+
+/// Focus table cell `(row, col)` with real buffer caret (optionally selecting entire cell text!).
+priv fn focus_table_cell(mut tab: Tab, block: u64, row: u64, col: u64, select_all: bool, click_off: Option<u64>) needs { std.sys.Fs, HostFfi } {
+    ensure_buffer(mut tab)
+    let st = if block < tab.doc.starts.len() { tab.doc.starts[block] } else { 0u64 }
+    let en = if block < tab.doc.ends.len() { tab.doc.ends[block] } else { st }
+    if std.mem.replace(mut tab.buf, .None) is .Some(b) {
+        if mdcore.ensure_table_cell_span(mut b, st, en, row, col) is .Some(cs) {
+            if select_all {
+                tab.anchor = cs.start
+                tab.caret = cs.end
+            } else if click_off is .Some(off) {
+                let csrc = if cs.start <= cs.end && cs.end <= b.text.len() { b.text[cs.start..cs.end].clone() } else { "" }
+                let dt = mdcore.build_display_text_ex(csrc, 0u64, 0u64, false, 0u64, true)
+                let pos = b.clamp_boundary(cs.start + dt.disp_to_src(off))
+                tab.anchor = pos
+                tab.caret = pos
+            } else {
+                tab.anchor = cs.end
+                tab.caret = cs.end
+            }
+            tab.buf = .Some(move b)
+            tab.live = .Some(LiveEdit {
+                row: 0u64, block, src_start: st, src_end: en,
+                in_code_fence: false, list_prefix_len: 0u64, trailing: false,
+                table_cell: .Some(mdcore.CellCoord { row, col }), grid_sel: .None,
+            })
+            tab.reveal_caret = true
+            return
+        }
+        tab.buf = .Some(move b)
+    }
+}
+
+priv fn apply_table_op(mut v: Viewer, block: u64, op: str, row: u64, col: u64) needs { std.sys.Fs, HostFfi } {
+    if v.tabs.items.is_empty() { return }
+    let ti = v.tabs.active
+    ensure_buffer(mut v.tabs.items[ti])
+    if block >= v.tabs.items[ti].doc.starts.len() { return }
+    let st = v.tabs.items[ti].doc.starts[block]
+    let en = v.tabs.items[ti].doc.ends[block]
+    let dest_r = row
+    let dest_c = col
+    if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+        if mdcore.parse_editable_table(b, st, en) is .Some(tbl) {
+            match op {
+                "add_row" => { dest_r = tbl.rows.len(); dest_c = 0u64; tbl.insert_row(tbl.rows.len()) }
+                "add_col" => { dest_r = 0u64; dest_c = tbl.aligns.len(); tbl.insert_col(tbl.aligns.len()) }
+                "tbl_row_above" => { tbl.insert_row(row); dest_r = row }
+                "tbl_row_below" => { tbl.insert_row(row + 1u64); dest_r = row + 1u64 }
+                "tbl_del_row" => { tbl.delete_row(row); dest_r = if row < tbl.rows.len() { row } else { tbl.rows.len() - 1u64 } }
+                "tbl_col_left" => { tbl.insert_col(col); dest_c = col }
+                "tbl_col_right" => { tbl.insert_col(col + 1u64); dest_c = col + 1u64 }
+                "tbl_del_col" => { tbl.delete_col(col); dest_c = if col < tbl.aligns.len() { col } else { tbl.aligns.len() - 1u64 } }
+                "tbl_align_left" => if col < tbl.aligns.len() { tbl.aligns[col] = .Left },
+                "tbl_align_center" => if col < tbl.aligns.len() { tbl.aligns[col] = .Center },
+                "tbl_align_right" => if col < tbl.aligns.len() { tbl.aligns[col] = .Right },
+                _ => (),
+            }
+            let _ = tbl.commit(mut b, v.tabs.items[ti].caret)
+            v.tabs.items[ti].buf = .Some(move b)
+            reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+            focus_table_cell(mut v.tabs.items[ti], block, dest_r, dest_c, false, .None)
+            update_window_title(v)
+            v.needs_redraw = true
+        } else {
+            v.tabs.items[ti].buf = .Some(move b)
+        }
+    }
+}
+
+priv fn handle_settings_action(mut v: Viewer, act: str) needs { std.sys.Env, std.sys.Fs, HostFfi } {
+    if act == "noop" { return }
+    v.settings.error_msg = .None
+    if act == "theme_system" {
+        v.settings.draft.theme = .System
+        v.theme = resolve_theme(.System, v.system_dark)
+    } else if act == "theme_light" {
+        v.settings.draft.theme = .Light
+        v.theme = resolve_theme(.Light, v.system_dark)
+    } else if act == "theme_dark" {
+        v.settings.draft.theme = .Dark
+        v.theme = resolve_theme(.Dark, v.system_dark)
+    } else if act == "zoom_inc" {
+        v.settings.draft.zoom_step(10i64)
+    } else if act == "zoom_dec" {
+        v.settings.draft.zoom_step(-10i64)
+    } else if act == "zoom_reset" {
+        v.settings.draft.zoom = 100i64
+    } else if act == "tablen_inc" {
+        // Exact Rust parity: ±1 step!
+        v.settings.draft.tab_title_limit = mdcore.clamp_tab_limit(v.settings.draft.tab_title_limit + 1u64)
+    } else if act == "tablen_dec" {
+        let dec = if v.settings.draft.tab_title_limit > 4u64 { v.settings.draft.tab_title_limit - 1u64 } else { 4u64 }
+        v.settings.draft.tab_title_limit = mdcore.clamp_tab_limit(dec)
+    } else if act == "tablen_reset" {
+        v.settings.draft.tab_title_limit = 30u64
+    } else if act == "vim_on" {
+        v.settings.draft.vim_mode = true
+    } else if act == "vim_off" {
+        v.settings.draft.vim_mode = false
+    } else if act == "pick_ui_font" {
+        if v.settings.all_fonts.is_empty() { v.settings.all_fonts = host_list_fonts_vec() }
+        v.settings.font_picker_target = 1u8
+        v.settings.font_filter = ""
+        v.settings.font_scroll_y = 0.0
+    } else if act == "pick_mono_font" {
+        if v.settings.all_fonts.is_empty() { v.settings.all_fonts = host_list_fonts_vec() }
+        v.settings.font_picker_target = 2u8
+        v.settings.font_filter = ""
+        v.settings.font_scroll_y = 0.0
+    } else if act == "font_back" {
+        v.settings.font_picker_target = 0u8
+        v.settings.font_filter = ""
+    } else if act == "font_auto" {
+        if v.settings.font_picker_target == 1u8 { v.settings.draft.ui_font = .None }
+        else if v.settings.font_picker_target == 2u8 { v.settings.draft.mono_font = .None }
+        v.settings.font_picker_target = 0u8
+    } else if act.starts_with("font_set:") {
+        let fname = act[9u64..act.len()].clone()
+        if v.settings.font_picker_target == 1u8 { v.settings.draft.ui_font = .Some(move fname) }
+        else if v.settings.font_picker_target == 2u8 { v.settings.draft.mono_font = .Some(move fname) }
+        v.settings.font_picker_target = 0u8
+    } else if act == "reset_keybinds" {
+        v.settings.draft.keybinds = Map.new<str, str>()
+        v.settings.recording_keybind = .None
+    } else if act.starts_with("rec_kb:") {
+        v.settings.recording_keybind = .Some(act[7u64..act.len()].clone())
+    } else if act == "cancel" {
+        v.theme = resolve_theme(v.settings.prev_theme_mode, v.system_dark)
+        v.settings.open = false
+        v.settings.font_picker_target = 0u8
+        v.settings.recording_keybind = .None
+        v.settings.error_msg = .None
+    } else if act == "save" {
+        if mdcore.validate_preferences(v.settings.draft) is .Some(err) {
+            v.settings.error_msg = .Some(move err)
+            v.needs_redraw = true
+            return
+        }
+        if !save_preferences(v.settings.draft) {
+            v.settings.error_msg = .Some("Failed to save settings.json")
+            v.needs_redraw = true
+            return
+        }
+        v.prefs = v.settings.draft.clone()
+        v.theme = resolve_theme(v.prefs.theme, v.system_dark)
+        apply_fonts(v.host, v.prefs)
+        for t in mut v.tabs.items {
+            t.row_heights.clear()
+            t.row_y.clear()
+        }
+        v.settings.open = false
+        v.settings.font_picker_target = 0u8
+        v.settings.recording_keybind = .None
+        v.settings.error_msg = .None
+    }
+    v.needs_redraw = true
+}
+
+priv fn format_stroke(mods: u64, key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if (mods & MOD_CTRL) != 0u64 { out.push_str("ctrl-") }
+    if (mods & MOD_SHIFT) != 0u64 { out.push_str("shift-") }
+    if (mods & MOD_ALT) != 0u64 { out.push_str("alt-") }
+    let lk = mdcore.ascii_lower(key)
+    let norm = if lk == "return" { "enter" } else { lk }
+    out.push_str(norm)
+    std.bytes.Bytes.into_str(move out) ?? norm
+}
+
+/// Check if `stroke` matches the user's effective binding for `default_key`.
+priv fn matches_bind(prefs: mdcore.Preferences, stroke: str, default_key: str) -> bool {
+    let eff = prefs.effective_binding(default_key)
+    !eff.is_empty() && eff == stroke
+}
+
+/// Lazily activate live Preview on the top visible row (or active rendered selection) for `begin_typing` / Vim!
+priv fn begin_typing_preview(mut v: Viewer, ti: u64) needs { std.sys.Fs, HostFfi } {
+    ensure_buffer(mut v.tabs.items[ti])
+    let top_row = current_top_row(v.tabs.items[ti])
+    let target_off: u64 = 0u64
+    if top_row < v.tabs.items[ti].rows.items.len() {
+        let bi = v.tabs.items[ti].rows.items[top_row].block_index()
+        if bi < v.tabs.items[ti].doc.starts.len() {
+            target_off = v.tabs.items[ti].doc.starts[bi]
+        }
+    }
+    v.tabs.items[ti].caret = target_off
+    v.tabs.items[ti].anchor = target_off
+    v.tabs.items[ti].doc_sel = .None
+    activate_live_at(mut v.tabs.items[ti], target_off)
+}
+
+/// Handle a keyboard press event across Settings, Dirty Prompt, Completion, Global Shortcuts, Vim, Table Cell, and Editor!
+pub fn handle_key_down(mut v: Viewer, mods: u64, key: str, text: str) needs { std.sys.Env, std.sys.Fs, HostFfi } {
+    let ctrl = (mods & MOD_CTRL) != 0u64
+    let shift = (mods & MOD_SHIFT) != 0u64
+
+    // Escape cancels any active table handle drag immediately
+    if key == "Escape" && (v.dragging_table_row.is_some() || v.dragging_table_col.is_some()) {
+        v.dragging_table_row = .None
+        v.dragging_table_col = .None
+        v.table_drop_target = .None
+        v.needs_redraw = true
+        return
+    }
+
+    // 1. Settings modal captures input
+    if v.settings.open {
+        if v.settings.recording_keybind is .Some(default_k) {
+            if key == "Escape" {
+                v.settings.recording_keybind = .None
+                v.settings.error_msg = .None
+            } else {
+                let stroke = format_stroke(mods, key)
+                if mdcore.validate_keybind(v.settings.draft, default_k, stroke) is .Some(err) {
+                    v.settings.error_msg = .Some(move err)
+                } else {
+                    v.settings.draft.keybinds.insert(default_k.clone(), move stroke)
+                    v.settings.recording_keybind = .None
+                    v.settings.error_msg = .None
+                }
+            }
+            v.needs_redraw = true
+            return
+        }
+        if key == "Escape" {
+            // Rust parity: Esc closes font picker first before closing Settings modal!
+            if v.settings.font_picker_target != 0u8 {
+                v.settings.font_picker_target = 0u8
+                v.settings.font_filter = ""
+                v.needs_redraw = true
+            } else {
+                handle_settings_action(mut v, "cancel")
+            }
+            return
+        }
+        if v.settings.font_picker_target != 0u8 {
+            if key == "Backspace" && !v.settings.font_filter.is_empty() {
+                let prev = std.text.char_start_before(v.settings.font_filter, v.settings.font_filter.len())
+                v.settings.font_filter = v.settings.font_filter[0u64..prev].clone()
+                v.settings.font_scroll_y = 0.0
+                v.needs_redraw = true
+                return
+            }
+            if !text.is_empty() && !ctrl {
+                v.settings.font_filter.push(text)
+                v.settings.font_scroll_y = 0.0
+                v.needs_redraw = true
+                return
+            }
+        }
+        return
+    }
+
+    // 2. Dirty confirmation prompt
+    if v.dirty_prompt_tab.is_some() {
+        if key == "Escape" {
+            v.dirty_prompt_tab = .None
+            v.dirty_prompt_error = .None
+            v.pending_close = .None
+            v.needs_redraw = true
+        }
+        return
+    }
+
+    // 3. Image completion popup
+    if std.mem.replace(mut v.completion, .None) is .Some(comp) {
+        if key == "Escape" {
+            v.completion = .None
+            v.needs_redraw = true
+            return
+        }
+        if key == "Down" {
+            if comp.items.len() > 0u64 { comp.selected = (comp.selected + 1u64) % comp.items.len() }
+            v.completion = .Some(move comp)
+            v.needs_redraw = true
+            return
+        }
+        if key == "Up" {
+            if comp.items.len() > 0u64 {
+                comp.selected = if comp.selected == 0u64 { comp.items.len() - 1u64 } else { comp.selected - 1u64 }
+            }
+            v.completion = .Some(move comp)
+            v.needs_redraw = true
+            return
+        }
+        if key == "Tab" || key == "Return" {
+            let sel = comp.selected
+            v.completion = .Some(move comp)
+            accept_completion(mut v, sel)
+            return
+        }
+        // Only keep popup open across printable typing/backspace; dismiss on navigation keys!
+        if !text.is_empty() || key == "Backspace" {
+            v.completion = .Some(move comp)
+        }
+    }
+
+    // 4. Global shortcuts (ALL consulting `v.prefs.effective_binding`!)
+    let stroke = format_stroke(mods, key)
+    if matches_bind(v.prefs, stroke, "ctrl-,") {
+        v.settings.open = true
+        v.settings.draft = v.prefs.clone()
+        v.settings.prev_theme_mode = v.prefs.theme
+        v.settings.scroll_y = 0.0
+        v.settings.font_picker_target = 0u8
+        v.settings.recording_keybind = .None
+        v.settings.error_msg = .None
+        v.needs_redraw = true
+        return
+    }
+    if matches_bind(v.prefs, stroke, "ctrl-q") { request_quit(mut v); return }
+    if matches_bind(v.prefs, stroke, "ctrl-e") { toggle_mode(mut v); return }
+    if matches_bind(v.prefs, stroke, "ctrl-s") { action_save(mut v, false); return }
+    if matches_bind(v.prefs, stroke, "ctrl-shift-s") { action_save(mut v, true); return }
+    if matches_bind(v.prefs, stroke, "ctrl-n") {
+        let id = v.next_tab_id
+        v.next_tab_id = v.next_tab_id + 1u64
+        let dir = if !v.last_open_dir.is_empty() { v.last_open_dir.clone() } else { "." }
+        let _ = v.tabs.push(new_draft_tab(id, dir))
+        v.completion = .None
+        v.context_menu = .None
+        update_window_title(v)
+        v.needs_redraw = true
+        return
+    }
+    if matches_bind(v.prefs, stroke, "ctrl-o") {
+        let dir = if v.tabs.items.len() > 0u64 { v.tabs.items[v.tabs.active].base_dir.clone() } else { v.last_open_dir.clone() }
+        HostFfi.dialog_open(v.host, dir)
+        return
+    }
+    if matches_bind(v.prefs, stroke, "ctrl-w") {
+        if v.tabs.items.is_empty() {
+            // Rust parity: Ctrl+W when 0 tabs open closes the window!
+            v.should_quit = true
+        } else {
+            request_close_tab(mut v, v.tabs.active)
+        }
+        return
+    }
+    if matches_bind(v.prefs, stroke, "ctrl-tab") || matches_bind(v.prefs, stroke, "ctrl-pagedown") {
+        v.tabs.next()
+        v.completion = .None
+        v.context_menu = .None
+        update_window_title(v)
+        v.needs_redraw = true
+        return
+    }
+    if matches_bind(v.prefs, stroke, "ctrl-shift-tab") || matches_bind(v.prefs, stroke, "ctrl-pageup") {
+        v.tabs.prev()
+        v.completion = .None
+        v.context_menu = .None
+        update_window_title(v)
+        v.needs_redraw = true
+        return
+    }
+    if (!v.prefs.vim_mode && matches_bind(v.prefs, stroke, "ctrl-r")) || matches_bind(v.prefs, stroke, "f5") {
+        reload_active_tab(mut v, true)
+        return
+    }
+    if matches_bind(v.prefs, stroke, "ctrl-+") || matches_bind(v.prefs, stroke, "ctrl-=") || stroke == "ctrl-shift-+" || stroke == "ctrl-shift-=" {
+        v.prefs.zoom_step(10i64)
+        for t in mut v.tabs.items { t.row_heights.clear(); t.row_y.clear() }
+        v.needs_redraw = true
+        return
+    }
+    if matches_bind(v.prefs, stroke, "ctrl--") || stroke == "ctrl-shift--" {
+        v.prefs.zoom_step(-10i64)
+        for t in mut v.tabs.items { t.row_heights.clear(); t.row_y.clear() }
+        v.needs_redraw = true
+        return
+    }
+    // Tab select 1..9 and 0 (honoring custom keybinds!)
+    let tab_keys: [str; 10] = ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9", "ctrl-0"]
+    for idx in 0u64..10u64 {
+        if matches_bind(v.prefs, stroke, tab_keys[idx]) {
+            if v.tabs.select(idx) {
+                v.completion = .None
+                v.context_menu = .None
+                update_window_title(v)
+                v.needs_redraw = true
+            }
+            return
+        }
+    }
+
+    if v.tabs.items.is_empty() { return }
+    let ti = v.tabs.active
+    v.tabs.items[ti].motion.stop()
+
+    // 5. Vim modal handler (works in Source, Live Preview, AND unfocused Preview!)
+    if v.prefs.vim_mode {
+        // Custom Vim page down/up keybind translation (`ctrl-j` / `ctrl-k`)
+        let vim_key = key.clone()
+        let vim_ctrl = ctrl
+        if matches_bind(v.prefs, stroke, "ctrl-j") { vim_key = "f"; vim_ctrl = true }
+        else if matches_bind(v.prefs, stroke, "ctrl-k") { vim_key = "b"; vim_ctrl = true }
+
+        let in_editing = v.tabs.items[ti].mode is .Source || v.tabs.items[ti].live.is_some()
+        // Activate live Preview on Vim Normal/Visual keys even when unfocused!
+        if !in_editing && !ctrl && !text.is_empty() && key != "Escape" {
+            begin_typing_preview(mut v, ti)
+        } else if !in_editing && vim_ctrl && (vim_key == "v" || vim_key == "d" || vim_key == "u" || vim_key == "f" || vim_key == "b" || vim_key == "r") {
+            begin_typing_preview(mut v, ti)
+        }
+
+        let is_now_editing = v.tabs.items[ti].mode is .Source || v.tabs.items[ti].live.is_some()
+        if is_now_editing {
+            ensure_buffer(mut v.tabs.items[ti])
+            if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+                let old_len = b.text.len()
+                let act = mdcore.vim_handle_key(mut v.tabs.items[ti].vim, mut b, mut v.tabs.items[ti].caret, mut v.yank, vim_key, text, vim_ctrl)
+                let delta = b.text.len().to_i64() - old_len.to_i64()
+                if v.tabs.items[ti].vim.yanked_to_clipboard && !v.yank.is_empty() {
+                    HostFfi.clipboard_set(v.host, v.yank, 0u64)
+                }
+                v.tabs.items[ti].anchor = if v.tabs.items[ti].vim.mode is .VisualChar | .VisualLine | .VisualBlock {
+                    v.tabs.items[ti].vim.visual_anchor
+                } else {
+                    v.tabs.items[ti].caret
+                }
+                v.tabs.items[ti].buf = .Some(move b)
+                match act {
+                    .None => (),
+                    .Consumed => {
+                        v.tabs.items[ti].reveal_caret = true
+                        sync_live_after_step(mut v.tabs.items[ti], delta, delta != 0i64, v.prefs.zoom_scale())
+                        update_window_title(v)
+                        v.needs_redraw = true
+                        return
+                    }
+                    .Save => { action_save(mut v, false); return }
+                    .Quit { force } => {
+                        // Rust parity: `:q` closes active tab (not whole app!); `:q!` force-closes active tab!
+                        if force {
+                            let _ = v.tabs.close(ti)
+                            update_window_title(v)
+                            v.needs_redraw = true
+                        } else {
+                            request_close_tab(mut v, ti)
+                        }
+                        return
+                    }
+                    .SaveQuit => {
+                        action_save(mut v, false)
+                        request_close_tab(mut v, ti)
+                        return
+                    }
+                    .GotoLine { line } => {
+                        let lh = 24.0 * v.prefs.zoom_scale()
+                        v.tabs.items[ti].scroll_y = line.to_f64() * lh
+                        v.tabs.items[ti].reveal_caret = true
+                        clamp_scroll(mut v, ti)
+                        v.needs_redraw = true
+                        return
+                    }
+                    .PageMove { pages, half } => {
+                        let vp_h = HostFfi.height(v.host).to_f64() - active_vp_top(v)
+                        let lh = 24.0 * v.prefs.zoom_scale()
+                        let pg_lines = ((vp_h / lh) - 2.0)
+                        let raw_lines = if pg_lines < 2.0 { 2.0 } else { pg_lines }
+                        let step_lines = (raw_lines * (if half { 0.5 } else { 1.0 })).to_i64() * pages
+                        if v.tabs.items[ti].buf is .Some(b2) {
+                            let cur_ln = b2.line_at_offset(v.tabs.items[ti].caret).to_i64()
+                            let target_ln = cur_ln + step_lines
+                            let clamped = if target_ln < 0i64 { 0u64 } else if target_ln.to_u64() >= b2.line_count() { b2.line_count() - 1u64 } else { target_ln.to_u64() }
+                            let new_c = b2.line_start(clamped)
+                            v.tabs.items[ti].caret = new_c
+                            v.tabs.items[ti].anchor = new_c
+                            v.tabs.items[ti].reveal_caret = true
+                        }
+                        sync_live_after_step(mut v.tabs.items[ti], 0i64, false, v.prefs.zoom_scale())
+                        v.needs_redraw = true
+                        return
+                    }
+                    .Message { text: msg } => { show_notice(mut v, msg); return }
+                }
+            }
+        }
+    }
+
+    // 6. Preview without focused block -> scrolling, Copy, SelectAll, or `begin_typing` (undo/paste/typing)!
+    let is_editing = v.tabs.items[ti].mode is .Source || v.tabs.items[ti].live.is_some()
+    if !is_editing {
+        if key == "Escape" {
+            v.context_menu = .None
+            v.tabs.items[ti].doc_sel = .None
+            v.needs_redraw = true
+            return
+        }
+        if ctrl && key == "c" {
+            if v.tabs.items[ti].doc_sel is .Some(ds) {
+                let txt = mdcore.copy_doc_selection(v.tabs.items[ti].doc, ds)
+                if !txt.is_empty() { HostFfi.clipboard_set(v.host, txt, 0u64) }
+            }
+            return
+        }
+        if ctrl && key == "a" {
+            if mdcore.select_all_doc(v.tabs.items[ti].doc) is .Some(sel) {
+                let txt = mdcore.copy_doc_selection(v.tabs.items[ti].doc, sel)
+                if !txt.is_empty() { HostFfi.clipboard_set(v.host, txt, 1u64) }
+                v.tabs.items[ti].doc_sel = .Some(move sel)
+                v.needs_redraw = true
+            }
+            return
+        }
+        let vp_h = HostFfi.height(v.host).to_f64() - active_vp_top(v)
+        let page_step = if vp_h - 80.0 > 100.0 { vp_h - 80.0 } else { 100.0 }
+        if key == "Down" { v.tabs.items[ti].scroll_y = v.tabs.items[ti].scroll_y + 60.0; clamp_scroll(mut v, ti); v.needs_redraw = true; return }
+        if key == "Up" { v.tabs.items[ti].scroll_y = v.tabs.items[ti].scroll_y - 60.0; clamp_scroll(mut v, ti); v.needs_redraw = true; return }
+        if key == "PageDown" { v.tabs.items[ti].scroll_y = v.tabs.items[ti].scroll_y + page_step; clamp_scroll(mut v, ti); v.needs_redraw = true; return }
+        if key == "PageUp" { v.tabs.items[ti].scroll_y = v.tabs.items[ti].scroll_y - page_step; clamp_scroll(mut v, ti); v.needs_redraw = true; return }
+        if key == "Home" { v.tabs.items[ti].scroll_y = 0.0; v.needs_redraw = true; return }
+        if key == "End" { v.tabs.items[ti].scroll_y = v.tabs.items[ti].content_h; clamp_scroll(mut v, ti); v.needs_redraw = true; return }
+
+        // Rust parity (`editor.rs:475-490`): typing/Enter/Tab/Left/Right/Backspace/Delete or editing Ctrl shortcuts
+        // in unfocused Preview call `begin_typing`!
+        let triggers_edit = (!text.is_empty() && !ctrl)
+            || key == "Return" || key == "Tab" || key == "Left" || key == "Right" || key == "Backspace" || key == "Delete"
+            || (ctrl && (key == "z" || key == "y" || key == "v" || key == "x" || key == "b" || key == "i" || key == "k" || key == "Backspace" || key == "Delete"))
+        if triggers_edit {
+            begin_typing_preview(mut v, ti)
+            // Fall through into section 7 to execute the key immediately!
+        } else {
+            return
+        }
+    }
+
+    // 7a. Real in-cell Table & Rectangular Grid Editing in Preview
+    if v.tabs.items[ti].mode is .Preview && v.tabs.items[ti].live is .Some(lv_tbl) && lv_tbl.table_cell is .Some(cell) {
+        // Escape clears grid_sel first, then exits table on second Escape!
+        if key == "Escape" {
+            if lv_tbl.grid_sel.is_some() {
+                v.tabs.items[ti].live = .Some(LiveEdit { grid_sel: .None, ..lv_tbl })
+            } else {
+                v.tabs.items[ti].live = .None
+            }
+            v.needs_redraw = true
+            return
+        }
+        ensure_buffer(mut v.tabs.items[ti])
+        let block = lv_tbl.block
+        let st = if block < v.tabs.items[ti].doc.starts.len() { v.tabs.items[ti].doc.starts[block] } else { lv_tbl.src_start }
+        let en = if block < v.tabs.items[ti].doc.ends.len() { v.tabs.items[ti].doc.ends[block] } else { lv_tbl.src_end }
+        let has_grid = lv_tbl.grid_sel.is_some()
+
+        // Rectangular grid operations (or table-wide Copy/Paste/Format/Delete)
+        if has_grid && (key == "Delete" || key == "Backspace" || (ctrl && (key == "c" || key == "x" || key == "v" || key == "b" || key == "i" || key == "a"))) {
+            if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+                if mdcore.parse_editable_table(b, st, en) is .Some(tbl) {
+                    let gs = lv_tbl.grid_sel ?? mdcore.GridSelection { anchor: cell, head: cell }
+                    if ctrl && key == "a" {
+                        let full = mdcore.GridSelection {
+                            anchor: mdcore.CellCoord { row: 0u64, col: 0u64 },
+                            head: mdcore.CellCoord { row: tbl.rows.len() - 1u64, col: tbl.aligns.len() - 1u64 },
+                        }
+                        v.tabs.items[ti].buf = .Some(move b)
+                        v.tabs.items[ti].live = .Some(LiveEdit { grid_sel: .Some(full), ..lv_tbl })
+                        v.needs_redraw = true
+                        return
+                    }
+                    if ctrl && key == "c" {
+                        let md_clip = tbl.copy_rect(gs)
+                        if !md_clip.is_empty() { HostFfi.clipboard_set(v.host, md_clip, 0u64) }
+                        v.tabs.items[ti].buf = .Some(move b)
+                        return
+                    }
+                    let next_grid = lv_tbl.grid_sel
+                    if ctrl && key == "x" {
+                        let md_clip = tbl.copy_rect(gs)
+                        if !md_clip.is_empty() { HostFfi.clipboard_set(v.host, md_clip, 0u64) }
+                        tbl.clear_rect(gs)
+                    } else if ctrl && key == "v" {
+                        let clip = host_clipboard_get_str(v.host, false)
+                        let (r0, _, c0, _) = gs.bounds()
+                        if !clip.is_empty() { next_grid = tbl.paste_at_rect(r0, c0, clip) }
+                    } else if ctrl && key == "b" {
+                        tbl.format_rect(gs, "**")
+                    } else if ctrl && key == "i" {
+                        tbl.format_rect(gs, "*")
+                    } else {
+                        tbl.clear_rect(gs)
+                    }
+                    let _ = tbl.commit(mut b, v.tabs.items[ti].caret)
+                    v.tabs.items[ti].buf = .Some(move b)
+                    reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+                    let nst = if block < v.tabs.items[ti].doc.starts.len() { v.tabs.items[ti].doc.starts[block] } else { st }
+                    let nen = if block < v.tabs.items[ti].doc.ends.len() { v.tabs.items[ti].doc.ends[block] } else { en }
+                    v.tabs.items[ti].live = .Some(LiveEdit { src_start: nst, src_end: nen, grid_sel: next_grid, ..lv_tbl })
+                    update_window_title(v)
+                    v.needs_redraw = true
+                    return
+                }
+                v.tabs.items[ti].buf = .Some(move b)
+            }
+            return
+        }
+
+        // Single-cell real buffer editing with in-cell caret, `<br>`, `\|`, Tab/Enter cell selection, and Shift+Arrows!
+        if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+            let cs_opt = mdcore.ensure_table_cell_span(mut b, st, en, cell.row, cell.col)
+            if cs_opt is .Some(cs) {
+                let cstart = cs.start
+                let cend = cs.end
+                let nrows = cs.table_last_row + 1u64
+                let ncols = cs.cols
+
+                // Undo / Redo inside table
+                if ctrl && key == "z" && !shift {
+                    if b.undo() is .Some(c) {
+                        v.tabs.items[ti].caret = c; v.tabs.items[ti].anchor = c
+                        v.tabs.items[ti].buf = .Some(move b)
+                        reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+                        update_window_title(v); v.needs_redraw = true
+                        return
+                    }
+                    v.tabs.items[ti].buf = .Some(move b)
+                    return
+                }
+                if (ctrl && shift && key == "z") || (ctrl && key == "y") {
+                    if b.redo() is .Some(c) {
+                        v.tabs.items[ti].caret = c; v.tabs.items[ti].anchor = c
+                        v.tabs.items[ti].buf = .Some(move b)
+                        reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+                        update_window_title(v); v.needs_redraw = true
+                        return
+                    }
+                    v.tabs.items[ti].buf = .Some(move b)
+                    return
+                }
+
+                // Shift+Enter inserts `<br>` inside the cell!
+                if key == "Return" && shift {
+                    let lo = if v.tabs.items[ti].anchor <= v.tabs.items[ti].caret { v.tabs.items[ti].anchor } else { v.tabs.items[ti].caret }
+                    let hi = if v.tabs.items[ti].anchor <= v.tabs.items[ti].caret { v.tabs.items[ti].caret } else { v.tabs.items[ti].anchor }
+                    let cl = if lo < cstart { cstart } else if lo > cend { cend } else { lo }
+                    let ch = if hi < cstart { cstart } else if hi > cend { cend } else { hi }
+                    let after = b.edit(cl, ch, "<br>", v.tabs.items[ti].caret, false)
+                    v.tabs.items[ti].caret = after; v.tabs.items[ti].anchor = after
+                    v.tabs.items[ti].buf = .Some(move b)
+                    reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+                    update_window_title(v); v.needs_redraw = true
+                    return
+                }
+
+                // Tab / Shift+Tab / Enter cell navigation (selecting destination cell text!)
+                if key == "Tab" {
+                    v.tabs.items[ti].buf = .Some(move b)
+                    if shift {
+                        if cell.col > 0u64 {
+                            focus_table_cell(mut v.tabs.items[ti], block, cell.row, cell.col - 1u64, true, .None)
+                        } else if cell.row > 0u64 && ncols > 0u64 {
+                            focus_table_cell(mut v.tabs.items[ti], block, cell.row - 1u64, ncols - 1u64, true, .None)
+                        } else {
+                            // Shift+Tab at (0,0) prepends a new header row!
+                            apply_table_op(mut v, block, "tbl_row_above", 0u64, 0u64)
+                        }
+                    } else {
+                        if cell.col + 1u64 < ncols {
+                            focus_table_cell(mut v.tabs.items[ti], block, cell.row, cell.col + 1u64, true, .None)
+                        } else if cell.row + 1u64 < nrows {
+                            focus_table_cell(mut v.tabs.items[ti], block, cell.row + 1u64, 0u64, true, .None)
+                        } else {
+                            apply_table_op(mut v, block, "add_row", 0u64, 0u64)
+                        }
+                    }
+                    v.needs_redraw = true
+                    return
+                }
+                if key == "Return" {
+                    v.tabs.items[ti].buf = .Some(move b)
+                    if cell.row + 1u64 < nrows {
+                        focus_table_cell(mut v.tabs.items[ti], block, cell.row + 1u64, cell.col, true, .None)
+                    } else {
+                        apply_table_op(mut v, block, "add_row", 0u64, cell.col)
+                    }
+                    v.needs_redraw = true
+                    return
+                }
+
+                // Up / Down arrows (Shift extends grid_sel; row 0 Up / last row Down exits table cleanly!)
+                if key == "Up" || key == "Down" {
+                    if shift {
+                        let nr = if key == "Up" { if cell.row > 0u64 { cell.row - 1u64 } else { 0u64 } }
+                            else { if cell.row + 1u64 < nrows { cell.row + 1u64 } else { nrows - 1u64 } }
+                        let anch = if lv_tbl.grid_sel is .Some(g) { g.anchor } else { cell }
+                        let head_c = mdcore.CellCoord { row: nr, col: cell.col }
+                        v.tabs.items[ti].buf = .Some(move b)
+                        v.tabs.items[ti].live = .Some(LiveEdit { table_cell: .Some(head_c), grid_sel: .Some(mdcore.GridSelection { anchor: anch, head: head_c }), ..lv_tbl })
+                        v.needs_redraw = true
+                        return
+                    }
+                    if key == "Up" {
+                        if cell.row > 0u64 {
+                            v.tabs.items[ti].buf = .Some(move b)
+                            focus_table_cell(mut v.tabs.items[ti], block, cell.row - 1u64, cell.col, false, .None)
+                        } else if st > 0u64 {
+                            let above = b.prev_char(st)
+                            v.tabs.items[ti].caret = above; v.tabs.items[ti].anchor = above
+                            v.tabs.items[ti].buf = .Some(move b)
+                            activate_live_at(mut v.tabs.items[ti], above)
+                        } else {
+                            v.tabs.items[ti].buf = .Some(move b)
+                        }
+                    } else {
+                        if cell.row + 1u64 < nrows {
+                            v.tabs.items[ti].buf = .Some(move b)
+                            focus_table_cell(mut v.tabs.items[ti], block, cell.row + 1u64, cell.col, false, .None)
+                        } else if en < b.text.len() {
+                            let below = b.next_char(en)
+                            v.tabs.items[ti].caret = below; v.tabs.items[ti].anchor = below
+                            v.tabs.items[ti].buf = .Some(move b)
+                            activate_live_at(mut v.tabs.items[ti], below)
+                        } else {
+                            // Down on last row of table at EOF -> VirtualLine::AfterFence!
+                            let eof = b.text.len()
+                            b.vline = .AfterFence { at: eof }
+                            v.tabs.items[ti].caret = eof; v.tabs.items[ti].anchor = eof
+                            v.tabs.items[ti].buf = .Some(move b)
+                            v.tabs.items[ti].live = .Some(LiveEdit {
+                                row: v.tabs.items[ti].rows.items.len(), block, src_start: eof, src_end: eof,
+                                in_code_fence: false, list_prefix_len: 0u64, trailing: true,
+                                table_cell: .None, grid_sel: .None,
+                            })
+                        }
+                    }
+                    v.needs_redraw = true
+                    return
+                }
+
+                // Left / Right / Home / End inside cell
+                if key == "Left" {
+                    let cur = v.tabs.items[ti].caret
+                    if !shift && v.tabs.items[ti].anchor != cur {
+                        let lo = if v.tabs.items[ti].anchor < cur { v.tabs.items[ti].anchor } else { cur }
+                        v.tabs.items[ti].caret = lo; v.tabs.items[ti].anchor = lo
+                        v.tabs.items[ti].buf = .Some(move b)
+                    } else if cur > cstart {
+                        let nxt = if ctrl {
+                            let wl = b.word_left(cur)
+                            if wl < cstart { cstart } else { wl }
+                        } else {
+                            b.prev_char(cur)
+                        }
+                        v.tabs.items[ti].caret = nxt
+                        if !shift { v.tabs.items[ti].anchor = nxt }
+                        v.tabs.items[ti].buf = .Some(move b)
+                    } else if cell.col > 0u64 {
+                        v.tabs.items[ti].buf = .Some(move b)
+                        if shift {
+                            let anch = if lv_tbl.grid_sel is .Some(g) { g.anchor } else { cell }
+                            let hc = mdcore.CellCoord { row: cell.row, col: cell.col - 1u64 }
+                            v.tabs.items[ti].live = .Some(LiveEdit { table_cell: .Some(hc), grid_sel: .Some(mdcore.GridSelection { anchor: anch, head: hc }), ..lv_tbl })
+                        } else {
+                            focus_table_cell(mut v.tabs.items[ti], block, cell.row, cell.col - 1u64, false, .None)
+                        }
+                    } else {
+                        v.tabs.items[ti].buf = .Some(move b)
+                    }
+                    v.needs_redraw = true
+                    return
+                }
+                if key == "Right" {
+                    let cur = v.tabs.items[ti].caret
+                    if !shift && v.tabs.items[ti].anchor != cur {
+                        let hi = if v.tabs.items[ti].anchor > cur { v.tabs.items[ti].anchor } else { cur }
+                        v.tabs.items[ti].caret = hi; v.tabs.items[ti].anchor = hi
+                        v.tabs.items[ti].buf = .Some(move b)
+                    } else if cur < cend {
+                        let nxt = if ctrl {
+                            let wr = b.word_right(cur)
+                            if wr > cend { cend } else { wr }
+                        } else {
+                            b.next_char(cur)
+                        }
+                        v.tabs.items[ti].caret = nxt
+                        if !shift { v.tabs.items[ti].anchor = nxt }
+                        v.tabs.items[ti].buf = .Some(move b)
+                    } else if cell.col + 1u64 < ncols {
+                        v.tabs.items[ti].buf = .Some(move b)
+                        if shift {
+                            let anch = if lv_tbl.grid_sel is .Some(g) { g.anchor } else { cell }
+                            let hc = mdcore.CellCoord { row: cell.row, col: cell.col + 1u64 }
+                            v.tabs.items[ti].live = .Some(LiveEdit { table_cell: .Some(hc), grid_sel: .Some(mdcore.GridSelection { anchor: anch, head: hc }), ..lv_tbl })
+                        } else {
+                            focus_table_cell(mut v.tabs.items[ti], block, cell.row, cell.col + 1u64, false, .Some(0u64))
+                        }
+                    } else {
+                        v.tabs.items[ti].buf = .Some(move b)
+                    }
+                    v.needs_redraw = true
+                    return
+                }
+                if key == "Home" {
+                    v.tabs.items[ti].caret = cstart
+                    if !shift { v.tabs.items[ti].anchor = cstart }
+                    v.tabs.items[ti].buf = .Some(move b)
+                    v.needs_redraw = true
+                    return
+                }
+                if key == "End" {
+                    v.tabs.items[ti].caret = cend
+                    if !shift { v.tabs.items[ti].anchor = cend }
+                    v.tabs.items[ti].buf = .Some(move b)
+                    v.needs_redraw = true
+                    return
+                }
+                if ctrl && key == "a" {
+                    v.tabs.items[ti].anchor = cstart
+                    v.tabs.items[ti].caret = cend
+                    v.tabs.items[ti].buf = .Some(move b)
+                    v.needs_redraw = true
+                    return
+                }
+
+                // Clamp selection inside cell for editing ops
+                let lo = if v.tabs.items[ti].anchor <= v.tabs.items[ti].caret { v.tabs.items[ti].anchor } else { v.tabs.items[ti].caret }
+                let hi = if v.tabs.items[ti].anchor <= v.tabs.items[ti].caret { v.tabs.items[ti].caret } else { v.tabs.items[ti].anchor }
+                let cl = if lo < cstart { cstart } else if lo > cend { cend } else { lo }
+                let ch = if hi < cstart { cstart } else if hi > cend { cend } else { hi }
+                let cell_edited = false
+
+                if ctrl && (key == "c" || key == "x") {
+                    if cl < ch {
+                        HostFfi.clipboard_set(v.host, b.text[cl..ch].clone(), 0u64)
+                        if key == "x" {
+                            let after = b.edit(cl, ch, "", v.tabs.items[ti].caret, false)
+                            v.tabs.items[ti].anchor = after; v.tabs.items[ti].caret = after; cell_edited = true
+                        }
+                    }
+                } else if ctrl && key == "v" {
+                    let clip = host_clipboard_get_str(v.host, false)
+                    if !clip.is_empty() {
+                        let has_tab = std.bytes.find_byte(clip, 0u64, clip.len(), '\t') < clip.len()
+                        let is_tbl = clip.trim().starts_with("|")
+                        if has_tab || is_tbl {
+                            if mdcore.parse_editable_table(b, st, en) is .Some(tbl) {
+                                let ng = tbl.paste_at_rect(cell.row, cell.col, clip)
+                                let _ = tbl.commit(mut b, v.tabs.items[ti].caret)
+                                v.tabs.items[ti].buf = .Some(move b)
+                                reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+                                let nst = if block < v.tabs.items[ti].doc.starts.len() { v.tabs.items[ti].doc.starts[block] } else { st }
+                                let nen = if block < v.tabs.items[ti].doc.ends.len() { v.tabs.items[ti].doc.ends[block] } else { en }
+                                v.tabs.items[ti].live = .Some(LiveEdit { src_start: nst, src_end: nen, grid_sel: ng, ..lv_tbl })
+                                update_window_title(v); v.needs_redraw = true
+                                return
+                            }
+                        } else {
+                            let enc = mdcore.encode_cell_text(clip)
+                            let after = b.edit(cl, ch, enc, v.tabs.items[ti].caret, false)
+                            v.tabs.items[ti].anchor = after; v.tabs.items[ti].caret = after; cell_edited = true
+                        }
+                    }
+                } else if ctrl && key == "b" {
+                    let r = mdcore.cmd_toggle_wrap(mut b, cl, ch, "**")
+                    v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; cell_edited = true
+                } else if ctrl && key == "i" {
+                    let r = mdcore.cmd_toggle_wrap(mut b, cl, ch, "*")
+                    v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; cell_edited = true
+                } else if key == "Backspace" {
+                    if cl < ch {
+                        let after = b.edit(cl, ch, "", v.tabs.items[ti].caret, false)
+                        v.tabs.items[ti].anchor = after; v.tabs.items[ti].caret = after; cell_edited = true
+                    } else if cl > cstart {
+                        if ctrl {
+                            let r = mdcore.cmd_delete_word_left(mut b, cl, cl, cstart)
+                            v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; cell_edited = true
+                        } else {
+                            let prev = b.prev_char(cl)
+                            let del_from = if prev > cstart && b.text[prev..cl] == "|" && b.text[prev - 1u64..prev] == "\\" { prev - 1u64 } else { prev }
+                            let after = b.edit(del_from, cl, "", v.tabs.items[ti].caret, true)
+                            v.tabs.items[ti].anchor = after; v.tabs.items[ti].caret = after; cell_edited = true
+                        }
+                    }
+                } else if key == "Delete" {
+                    if cl < ch {
+                        let after = b.edit(cl, ch, "", v.tabs.items[ti].caret, false)
+                        v.tabs.items[ti].anchor = after; v.tabs.items[ti].caret = after; cell_edited = true
+                    } else if ch < cend {
+                        if ctrl {
+                            let r = mdcore.cmd_delete_word_right(mut b, ch, ch, cend)
+                            v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; cell_edited = true
+                        } else {
+                            let nxt = b.next_char(ch)
+                            let del_to = if ch + 1u64 < cend && b.text[ch..nxt] == "\\" && b.text[nxt..nxt + 1u64] == "|" { nxt + 1u64 } else { nxt }
+                            let after = b.edit(ch, del_to, "", v.tabs.items[ti].caret, false)
+                            v.tabs.items[ti].anchor = after; v.tabs.items[ti].caret = after; cell_edited = true
+                        }
+                    }
+                } else if !text.is_empty() && !ctrl {
+                    let enc = mdcore.encode_cell_text(text)
+                    let r = mdcore.cmd_insert_text(mut b, cl, ch, enc, enc.len() == 1u64)
+                    v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; cell_edited = true
+                }
+
+                v.tabs.items[ti].buf = .Some(move b)
+                if cell_edited {
+                    reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+                    let nst = if block < v.tabs.items[ti].doc.starts.len() { v.tabs.items[ti].doc.starts[block] } else { st }
+                    let nen = if block < v.tabs.items[ti].doc.ends.len() { v.tabs.items[ti].doc.ends[block] } else { en }
+                    v.tabs.items[ti].live = .Some(LiveEdit { src_start: nst, src_end: nen, ..lv_tbl })
+                    update_window_title(v)
+                }
+                v.needs_redraw = true
+                return
+            }
+            v.tabs.items[ti].buf = .Some(move b)
+        }
+        return
+    }
+
+    // 7. Active editing (Source mode or Live Preview prose/heading/code block)
+    ensure_buffer(mut v.tabs.items[ti])
+    let in_code = v.tabs.items[ti].live is .Some(lv) && lv.in_code_fence
+    let fence_min: u64 = if v.tabs.items[ti].live is .Some(lv) && lv.in_code_fence { lv.src_start } else { 0u64 }
+    let fence_max_opt: Option<u64> = if v.tabs.items[ti].live is .Some(lv) && lv.in_code_fence { .Some(lv.src_end) } else { .None }
+    let .Some(b) = std.mem.replace(mut v.tabs.items[ti].buf, .None) else { return }
+    let fence_max = fence_max_opt ?? b.text.len()
+
+    // Esc in Preview commits & exits Live Preview; Esc in Source clears selection!
+    if key == "Escape" {
+        b.seal_undo()
+        v.tabs.items[ti].buf = .Some(move b)
+        if v.tabs.items[ti].mode is .Preview {
+            v.tabs.items[ti].live = .None
+            reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+        } else {
+            v.tabs.items[ti].anchor = v.tabs.items[ti].caret
+        }
+        v.needs_redraw = true
+        return
+    }
+
+    let old_len = b.text.len()
+    let edited = false
+
+    if ctrl && key == "z" && !shift {
+        if b.undo() is .Some(c) { v.tabs.items[ti].caret = c; v.tabs.items[ti].anchor = c; edited = true }
+    } else if (ctrl && shift && key == "z") || (ctrl && key == "y") {
+        if b.redo() is .Some(c) { v.tabs.items[ti].caret = c; v.tabs.items[ti].anchor = c; edited = true }
+    } else if ctrl && key == "a" {
+        v.tabs.items[ti].anchor = 0u64
+        v.tabs.items[ti].caret = b.text.len()
+    } else if ctrl && (key == "c" || key == "x") {
+        let lo = if v.tabs.items[ti].anchor <= v.tabs.items[ti].caret { v.tabs.items[ti].anchor } else { v.tabs.items[ti].caret }
+        let hi = if v.tabs.items[ti].anchor <= v.tabs.items[ti].caret { v.tabs.items[ti].caret } else { v.tabs.items[ti].anchor }
+        if lo < hi {
+            HostFfi.clipboard_set(v.host, b.text[lo..hi].clone(), 0u64)
+            if key == "x" {
+                let after = b.edit(lo, hi, "", v.tabs.items[ti].caret, false)
+                v.tabs.items[ti].caret = after
+                v.tabs.items[ti].anchor = after
+                edited = true
+            }
+        }
+    } else if ctrl && key == "v" {
+        let clip = host_clipboard_get_str(v.host, false)
+        if !clip.is_empty() {
+            let lo = if v.tabs.items[ti].anchor <= v.tabs.items[ti].caret { v.tabs.items[ti].anchor } else { v.tabs.items[ti].caret }
+            let hi = if v.tabs.items[ti].anchor <= v.tabs.items[ti].caret { v.tabs.items[ti].caret } else { v.tabs.items[ti].anchor }
+            let after = b.edit(lo, hi, clip, v.tabs.items[ti].caret, false)
+            v.tabs.items[ti].caret = after
+            v.tabs.items[ti].anchor = after
+            edited = true
+        }
+    } else if ctrl && key == "b" {
+        let r = mdcore.cmd_toggle_wrap(mut b, v.tabs.items[ti].anchor, v.tabs.items[ti].caret, "**")
+        v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; edited = true
+    } else if ctrl && key == "i" {
+        let r = mdcore.cmd_toggle_wrap(mut b, v.tabs.items[ti].anchor, v.tabs.items[ti].caret, "*")
+        v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; edited = true
+    } else if ctrl && key == "k" {
+        let r = mdcore.cmd_insert_link(mut b, v.tabs.items[ti].anchor, v.tabs.items[ti].caret)
+        v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; edited = true
+    } else if key == "Backspace" {
+        if ctrl {
+            let r = mdcore.cmd_delete_word_left(mut b, v.tabs.items[ti].anchor, v.tabs.items[ti].caret, fence_min)
+            v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; edited = true
+        } else if !in_code || v.tabs.items[ti].anchor != v.tabs.items[ti].caret || v.tabs.items[ti].caret > fence_min {
+            let r = mdcore.cmd_backspace(mut b, v.tabs.items[ti].anchor, v.tabs.items[ti].caret)
+            v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; edited = true
+            if v.prefs.vim_mode { v.tabs.items[ti].vim.record_insert_backspace() }
+        }
+    } else if key == "Delete" {
+        if ctrl {
+            let r = mdcore.cmd_delete_word_right(mut b, v.tabs.items[ti].anchor, v.tabs.items[ti].caret, fence_max)
+            v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; edited = true
+        } else if !in_code || v.tabs.items[ti].anchor != v.tabs.items[ti].caret || v.tabs.items[ti].caret < fence_max {
+            let r = mdcore.cmd_delete(mut b, v.tabs.items[ti].anchor, v.tabs.items[ti].caret)
+            v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; edited = true
+        }
+    } else if key == "Return" {
+        let r = mdcore.cmd_enter(mut b, v.tabs.items[ti].anchor, v.tabs.items[ti].caret, shift, in_code)
+        v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; edited = true
+    } else if key == "Tab" {
+        let r = mdcore.cmd_indent_ex(mut b, v.tabs.items[ti].anchor, v.tabs.items[ti].caret, shift, in_code)
+        v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; edited = true
+    } else if key == "Left" {
+        if !shift && v.tabs.items[ti].anchor != v.tabs.items[ti].caret {
+            let lo = if v.tabs.items[ti].anchor < v.tabs.items[ti].caret { v.tabs.items[ti].anchor } else { v.tabs.items[ti].caret }
+            v.tabs.items[ti].caret = lo; v.tabs.items[ti].anchor = lo
+        } else {
+            v.tabs.items[ti].caret = if ctrl { b.word_left(v.tabs.items[ti].caret) } else { b.prev_char(v.tabs.items[ti].caret) }
+            if !shift { v.tabs.items[ti].anchor = v.tabs.items[ti].caret }
+        }
+    } else if key == "Right" {
+        if !shift && v.tabs.items[ti].anchor != v.tabs.items[ti].caret {
+            let hi = if v.tabs.items[ti].anchor > v.tabs.items[ti].caret { v.tabs.items[ti].anchor } else { v.tabs.items[ti].caret }
+            v.tabs.items[ti].caret = hi; v.tabs.items[ti].anchor = hi
+        } else {
+            v.tabs.items[ti].caret = if ctrl { b.word_right(v.tabs.items[ti].caret) } else { b.next_char(v.tabs.items[ti].caret) }
+            if !shift { v.tabs.items[ti].anchor = v.tabs.items[ti].caret }
+        }
+    } else if key == "Up" {
+        let ln = b.line_at_offset(v.tabs.items[ti].caret)
+        if ln > 0u64 {
+            let col = v.tabs.items[ti].caret - b.line_start(ln)
+            let ps = b.line_start(ln - 1u64)
+            let pe = b.line_end(ln - 1u64)
+            v.tabs.items[ti].caret = b.clamp_boundary(if ps + col <= pe { ps + col } else { pe })
+        }
+        if !shift { v.tabs.items[ti].anchor = v.tabs.items[ti].caret }
+    } else if key == "Down" {
+        let ln = b.line_at_offset(v.tabs.items[ti].caret)
+        if ln + 1u64 < b.line_count() {
+            let col = v.tabs.items[ti].caret - b.line_start(ln)
+            let ns = b.line_start(ln + 1u64)
+            let ne = b.line_end(ln + 1u64)
+            v.tabs.items[ti].caret = b.clamp_boundary(if ns + col <= ne { ns + col } else { ne })
+        } else if in_code && v.tabs.items[ti].mode is .Preview {
+            // Down at bottom of EOF code block -> VirtualLine::AfterFence!
+            let eof = b.text.len()
+            b.vline = .AfterFence { at: eof }
+            v.tabs.items[ti].caret = eof; v.tabs.items[ti].anchor = eof
+            v.tabs.items[ti].buf = .Some(move b)
+            v.tabs.items[ti].live = .Some(LiveEdit {
+                row: v.tabs.items[ti].rows.items.len(), block: 0u64, src_start: eof, src_end: eof,
+                in_code_fence: false, list_prefix_len: 0u64, trailing: true,
+                table_cell: .None, grid_sel: .None,
+            })
+            v.needs_redraw = true
+            return
+        }
+        if !shift { v.tabs.items[ti].anchor = v.tabs.items[ti].caret }
+    } else if key == "PageUp" || key == "PageDown" {
+        let vp_h = HostFfi.height(v.host).to_f64() - active_vp_top(v)
+        let lh = 24.0 * v.prefs.zoom_scale()
+        let step = ((vp_h / lh) - 2.0).to_u64()
+        let pg = if step < 2u64 { 2u64 } else { step }
+        let ln = b.line_at_offset(v.tabs.items[ti].caret)
+        let target = if key == "PageUp" {
+            if ln > pg { ln - pg } else { 0u64 }
+        } else {
+            if ln + pg < b.line_count() { ln + pg } else { b.line_count() - 1u64 }
+        }
+        v.tabs.items[ti].caret = b.line_start(target)
+        if !shift { v.tabs.items[ti].anchor = v.tabs.items[ti].caret }
+    } else if key == "Home" {
+        v.tabs.items[ti].caret = if ctrl { 0u64 } else { mdcore.cmd_smart_home(b, v.tabs.items[ti].caret, in_code) }
+        if !shift { v.tabs.items[ti].anchor = v.tabs.items[ti].caret }
+    } else if key == "End" {
+        v.tabs.items[ti].caret = if ctrl { b.text.len() } else { b.line_end(b.line_at_offset(v.tabs.items[ti].caret)) }
+        if !shift { v.tabs.items[ti].anchor = v.tabs.items[ti].caret }
+    } else if !text.is_empty() && !ctrl {
+        let r = mdcore.cmd_insert_text(mut b, v.tabs.items[ti].anchor, v.tabs.items[ti].caret, text, !in_code)
+        v.tabs.items[ti].anchor = r.anchor; v.tabs.items[ti].caret = r.head; edited = true
+        if v.prefs.vim_mode { v.tabs.items[ti].vim.record_insert_text(text) }
+    }
+
+    let delta = b.text.len().to_i64() - old_len.to_i64()
+    v.tabs.items[ti].buf = .Some(move b)
+    v.tabs.items[ti].reveal_caret = true
+
+    if v.tabs.items[ti].mode is .Preview {
+        sync_live_after_step(mut v.tabs.items[ti], delta, edited, v.prefs.zoom_scale())
+    }
+    if edited {
+        refresh_completion(mut v)
+        update_window_title(v)
+    }
+    v.needs_redraw = true
+}
+
+priv fn hit_test_at(v: Viewer, px: f64, py: f64) -> Option<HitKind> {
+    let i = v.hits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if v.hits[i].contains(px, py) {
+            return .Some(v.hits[i].kind.clone())
+        }
+    }
+    .None
+}
+
+priv fn cursor_at(v: Viewer, px: f64, py: f64) -> u64 {
+    let i = v.hits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if v.hits[i].contains(px, py) {
+            return v.hits[i].cursor
+        }
+    }
+    CUR_DEFAULT
+}
+
+/// Rust `selection::pick` parity: exact hit inside a text element, OR snaps vertical gaps to end of
+/// block above, above-all to start of first block, below-all to end of last block!
+priv fn pick_text_pos(v: Viewer, px: f64, py: f64) -> Option<mdcore.SelPos> needs { HostFfi } {
+    if v.text_hits.is_empty() { return .None }
+    let empty_spans: [u8; 0] = []
+    let vp_top = active_vp_top(v)
+    let vp_bot = HostFfi.height(v.host).to_f64() - 1.0
+    let cy = if py < vp_top { vp_top } else if py > vp_bot { vp_bot } else { py }
+
+    // 1. Exact vertical match (with wide horizontal margin)
+    for th in v.text_hits {
+        if cy >= th.y && cy <= th.y + th.h && px >= th.x - 24.0 && px <= th.x + th.w + 24.0 {
+            let rx = if px < th.x { 0.0 } else { px - th.x }
+            let off = HostFfi.text_hit(v.host, th.text, empty_spans, th.w, th.font_size, if th.is_mono { 1u64 } else { 0u64 }, th.align, rx, cy - th.y)
+            return .Some(mdcore.SelPos { key: th.key.clone(), offset: th.base_offset + off })
+        }
+    }
+    // 2. Same horizontal band (margins outside text column)
+    for th in v.text_hits {
+        if cy >= th.y && cy <= th.y + th.h {
+            let off = if px < th.x { 0u64 } else { th.text.len() }
+            return .Some(mdcore.SelPos { key: th.key.clone(), offset: th.base_offset + off })
+        }
+    }
+    // 3. Vertical gap: snap to end of last element above `cy`, or start of first element below `cy`
+    let best_above: Option<u64> = .None
+    let best_above_y: f64 = -1000000.0
+    let best_below: Option<u64> = .None
+    let best_below_y: f64 = 1000000.0
+    for i in 0u64..v.text_hits.len() {
+        let th = v.text_hits[i]
+        if th.y + th.h <= cy && th.y + th.h > best_above_y {
+            best_above_y = th.y + th.h
+            best_above = .Some(i)
+        }
+        if th.y >= cy && th.y < best_below_y {
+            best_below_y = th.y
+            best_below = .Some(i)
+        }
+    }
+    if best_above is .Some(ai) {
+        let th = v.text_hits[ai]
+        return .Some(mdcore.SelPos { key: th.key.clone(), offset: th.base_offset + th.text.len() })
+    }
+    if best_below is .Some(bi) {
+        let th = v.text_hits[bi]
+        return .Some(mdcore.SelPos { key: th.key.clone(), offset: th.base_offset })
+    }
+    .None
+}
+
+/// Map a `(px, py)` point in Source view to a buffer byte offset.
+priv fn source_offset_at(v: Viewer, ti: u64, px: f64, py: f64) -> Option<u64> needs { HostFfi } {
+    let .Some(b) = v.tabs.items[ti].buf else { return .None }
+    let zoom = v.prefs.zoom_scale()
+    let fsz = 16.0 * zoom
+    let line_h = 24.0 * zoom
+    let pad: f64 = 16.0
+    let gutter_w = source_gutter_width(v.prefs.vim_mode, b.line_count(), zoom)
+    let text_x = gutter_w + pad
+    let vp_top = active_vp_top(v)
+    let y_rel = py - vp_top - pad + v.tabs.items[ti].scroll_y
+    let ln = if y_rel > 0.0 { (y_rel / line_h).to_u64() } else { 0u64 }
+    let cln = if ln < b.line_count() { ln } else { b.line_count() - 1u64 }
+    let lt = b.line_text(cln).replace("\t", " ")
+    let empty_spans: [u8; 0] = []
+    let col_b = HostFfi.text_hit(v.host, lt, empty_spans, -1.0, fsz, 1u64, 0u64, px - text_x + v.tabs.items[ti].scroll_x, 2.0)
+    .Some(b.clamp_boundary(b.line_start(cln) + col_b))
+}
+
+pub fn handle_mouse_down(mut v: Viewer, btn: u64, clicks: u64, mods: u64, px: f64, py: f64) needs { std.sys.Env, std.sys.Fs, HostFfi } {
+    let hit = hit_test_at(v, px, py)
+    v.pending_live_block = .None
+
+    // Dismiss image completion on any click outside the popup
+    if v.completion.is_some() && !(hit is .Some(.CompletionChoice { .. })) {
+        v.completion = .None
+        v.needs_redraw = true
+    }
+
+    // Middle-click on tab closes it
+    if btn == BTN_MIDDLE {
+        match hit {
+            .Some(.TabSelect { index }) | .Some(.TabClose { index }) => request_close_tab(mut v, index),
+            _ => (),
+        }
+        return
+    }
+
+    // Right-click opens context menu (Preview-only, never in Source or 0 tabs!)
+    if btn == BTN_RIGHT {
+        if v.settings.open || v.dirty_prompt_tab.is_some() || v.tabs.items.is_empty() { return }
+        let ti = v.tabs.active
+        if v.tabs.items[ti].mode is .Source { return }
+        match hit {
+            .Some(.TableCell { block, row, col }) => {
+                // Rust parity: right-clicking a table cell focuses it first!
+                focus_table_cell(mut v.tabs.items[ti], block, row, col, false, .None)
+                let (trows, tcols): (u64, u64) = match v.tabs.items[ti].doc.blocks[block] {
+                    .Table { header, rows, .. } => (rows.len() + 1u64, header.len()),
+                    _ => (1u64, 1u64),
+                }
+                v.context_menu = .Some(ContextMenu {
+                    x: px, y: py, table_block: .Some(block), table_row: row, table_col: col,
+                    table_rows: trows, table_cols: tcols, can_copy: false,
+                })
+            }
+            _ => {
+                if py >= active_vp_top(v) {
+                    let can_copy = (v.tabs.items[ti].doc_sel is .Some(ds) && !ds.is_empty())
+                        || (v.tabs.items[ti].live.is_some() && v.tabs.items[ti].anchor != v.tabs.items[ti].caret)
+                    v.context_menu = .Some(ContextMenu {
+                        x: px, y: py, table_block: .None, table_row: 0u64, table_col: 0u64,
+                        table_rows: 0u64, table_cols: 0u64, can_copy,
+                    })
+                }
+            }
+        }
+        v.needs_redraw = true
+        return
+    }
+
+    // Left click
+    if v.context_menu.is_some() && !(hit is .Some(.ContextAction { .. })) {
+        v.context_menu = .None
+        v.needs_redraw = true
+    }
+    if v.tabs.items.len() > 0u64 {
+        v.tabs.items[v.tabs.active].motion.stop()
+    }
+
+    match hit {
+        .Some(.SettingsBackdrop) => { handle_settings_action(mut v, "cancel"); return }
+        .Some(.SettingsBtn { action }) => { handle_settings_action(mut v, action); return }
+        .Some(.DirtyBackdrop) => {
+            v.dirty_prompt_tab = .None
+            v.dirty_prompt_error = .None
+            v.pending_close = .None
+            v.needs_redraw = true
+            return
+        }
+        .Some(.DirtyPromptBtn { choice }) => {
+            if choice == 99u8 { return }
+            let tid = v.dirty_prompt_tab
+            if choice == 0u8 {
+                v.dirty_prompt_tab = .None
+                v.dirty_prompt_error = .None
+                v.pending_close = .None
+            } else if choice == 1u8 {
+                v.dirty_prompt_tab = .None
+                v.dirty_prompt_error = .None
+                if tid is .Some(id) {
+                    for i in 0u64..v.tabs.items.len() {
+                        if v.tabs.items[i].id == id {
+                            if std.mem.replace(mut v.tabs.items[i].buf, .None) is .Some(b) { b.mark_saved(); v.tabs.items[i].buf = .Some(move b) }
+                            break
+                        }
+                    }
+                }
+                resume_pending_close(mut v)
+            } else if choice == 2u8 {
+                action_save(mut v, false)
+            }
+            v.needs_redraw = true
+            return
+        }
+        .Some(.NoticeDismiss) => {
+            if v.tabs.items.len() > 0u64 { v.tabs.items[v.tabs.active].notice = .None; v.needs_redraw = true }
+            return
+        }
+        .Some(.CompletionChoice { index }) => { accept_completion(mut v, index); return }
+        .Some(.ContextAction { action }) => {
+            let cm = v.context_menu
+            v.context_menu = .None
+            if action == "copy" {
+                handle_key_down(mut v, MOD_CTRL, "c", "")
+            } else if action == "select_all" {
+                handle_key_down(mut v, MOD_CTRL, "a", "")
+            } else if cm is .Some(c) && c.table_block is .Some(tb) {
+                apply_table_op(mut v, tb, action, c.table_row, c.table_col)
+            }
+            v.needs_redraw = true
+            return
+        }
+        .Some(.TabSelect { index }) => {
+            if v.tabs.select(index) {
+                v.completion = .None
+                v.context_menu = .None
+                update_window_title(v)
+                v.needs_redraw = true
+            }
+            return
+        }
+        .Some(.TabClose { index }) => { request_close_tab(mut v, index); return }
+        .Some(.BtnToggleMode) => { toggle_mode(mut v); return }
+        .Some(.BtnSettings) => { handle_key_down(mut v, MOD_CTRL, ",", ""); return }
+        .Some(.ScrollbarThumb) => {
+            // Rust parity: preserve exact grab offset inside thumb!
+            if v.tabs.items.len() > 0u64 {
+                let ti = v.tabs.active
+                let vp_top = active_vp_top(v)
+                let vp_h = HostFfi.height(v.host).to_f64() - vp_top
+                let thumb = mdcore.scrollbar_thumb(v.tabs.items[ti].scroll_y, vp_h, v.tabs.items[ti].content_h, vp_h - 8.0)
+                v.dragging_scrollbar = true
+                v.drag_thumb_offset = py - (vp_top + 4.0 + thumb.top)
+            }
+            return
+        }
+        .Some(.ScrollbarTrack) => {
+            if v.tabs.items.len() > 0u64 {
+                let ti = v.tabs.active
+                let vp_top = active_vp_top(v)
+                let vp_h = HostFfi.height(v.host).to_f64() - vp_top
+                let thumb = mdcore.scrollbar_thumb(v.tabs.items[ti].scroll_y, vp_h, v.tabs.items[ti].content_h, vp_h - 8.0)
+                let now_ms = HostFfi.now_ns().to_f64() / 1000000.0
+                let step = if vp_h - 80.0 > 100.0 { vp_h - 80.0 } else { 100.0 }
+                let delta = if py < vp_top + 4.0 + thumb.top { -step } else { step }
+                v.tabs.items[ti].motion.page(delta, now_ms)
+                v.needs_redraw = true
+            }
+            return
+        }
+        .Some(.CodeCopy { block }) => {
+            if v.tabs.items.len() > 0u64 {
+                let ti = v.tabs.active
+                if block < v.tabs.items[ti].doc.blocks.len() && v.tabs.items[ti].doc.blocks[block] is .Code { code, .. } {
+                    HostFfi.clipboard_set(v.host, code, 0u64)
+                    v.tabs.items[ti].copied_code_block = .Some(block)
+                    v.tabs.items[ti].copied_code_until_ms = HostFfi.now_ns().to_f64() / 1000000.0 + 1000.0
+                    v.needs_redraw = true
+                }
+            }
+            return
+        }
+        .Some(.Checkbox { src_offset }) => {
+            if v.tabs.items.len() > 0u64 {
+                let ti = v.tabs.active
+                ensure_buffer(mut v.tabs.items[ti])
+                if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+                    if mdcore.cmd_toggle_checkbox(mut b, src_offset) {
+                        v.tabs.items[ti].buf = .Some(move b)
+                        reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+                        update_window_title(v)
+                        v.needs_redraw = true
+                    } else {
+                        v.tabs.items[ti].buf = .Some(move b)
+                    }
+                }
+            }
+            return
+        }
+        .Some(.Link { target }) => {
+            follow_link(mut v, target)
+            return
+        }
+        .Some(.TableAddRow { block }) => { apply_table_op(mut v, block, "add_row", 0u64, 0u64); return }
+        .Some(.TableAddCol { block }) => { apply_table_op(mut v, block, "add_col", 0u64, 0u64); return }
+        .Some(.TableRowHandle { block, row }) => {
+            // Rust parity: clicking a row handle selects the ENTIRE row immediately & starts drag!
+            if v.tabs.items.len() > 0u64 {
+                let ti = v.tabs.active
+                let ncols = match v.tabs.items[ti].doc.blocks[block] { .Table { header, .. } => header.len(), _ => 1u64 }
+                focus_table_cell(mut v.tabs.items[ti], block, row, 0u64, false, .None)
+                if v.tabs.items[ti].live is .Some(lv) {
+                    v.tabs.items[ti].live = .Some(LiveEdit {
+                        grid_sel: .Some(mdcore.GridSelection {
+                            anchor: mdcore.CellCoord { row, col: 0u64 },
+                            head: mdcore.CellCoord { row, col: if ncols > 0u64 { ncols - 1u64 } else { 0u64 } },
+                        }),
+                        ..lv
+                    })
+                }
+                v.dragging_table_row = .Some((block, row))
+                v.table_drop_target = .Some(row)
+                v.needs_redraw = true
+            }
+            return
+        }
+        .Some(.TableColHandle { block, col }) => {
+            // Rust parity: clicking a col handle selects the ENTIRE column immediately & starts drag!
+            if v.tabs.items.len() > 0u64 {
+                let ti = v.tabs.active
+                let nrows = match v.tabs.items[ti].doc.blocks[block] { .Table { rows, .. } => rows.len() + 1u64, _ => 1u64 }
+                focus_table_cell(mut v.tabs.items[ti], block, 0u64, col, false, .None)
+                if v.tabs.items[ti].live is .Some(lv) {
+                    v.tabs.items[ti].live = .Some(LiveEdit {
+                        grid_sel: .Some(mdcore.GridSelection {
+                            anchor: mdcore.CellCoord { row: 0u64, col },
+                            head: mdcore.CellCoord { row: if nrows > 0u64 { nrows - 1u64 } else { 0u64 }, col },
+                        }),
+                        ..lv
+                    })
+                }
+                v.dragging_table_col = .Some((block, col))
+                v.table_drop_target = .Some(col)
+                v.needs_redraw = true
+            }
+            return
+        }
+        .Some(.TableCell { block, row, col }) => {
+            if v.tabs.items.len() > 0u64 {
+                let ti = v.tabs.active
+                let coord = mdcore.CellCoord { row, col }
+                if (mods & MOD_SHIFT) != 0u64 {
+                    if v.tabs.items[ti].live is .Some(lv) && lv.block == block && lv.table_cell is .Some(prev_c) {
+                        let anch = if lv.grid_sel is .Some(g) { g.anchor } else { prev_c }
+                        v.tabs.items[ti].live = .Some(LiveEdit {
+                            table_cell: .Some(coord),
+                            grid_sel: .Some(mdcore.GridSelection { anchor: anch, head: coord }),
+                            ..lv
+                        })
+                        v.needs_redraw = true
+                        return
+                    }
+                }
+                let click_off: Option<u64> = if pick_text_pos(v, px, py) is .Some(tp) { .Some(tp.offset) } else { .None }
+                focus_table_cell(mut v.tabs.items[ti], block, row, col, false, click_off)
+                v.dragging_table_grid = .Some((block, coord))
+                v.needs_redraw = true
+            }
+            return
+        }
+        .Some(.PreviewBlock { row, block, src_start, src_end }) => {
+            if v.tabs.items.is_empty() { return }
+            let ti = v.tabs.active
+            // Double/triple click selects word/line in Preview (matching exact TextHit chunk!)
+            if clicks >= 2u64 {
+                if pick_text_pos(v, px, py) is .Some(pos) {
+                    for th in v.text_hits {
+                        if th.key == pos.key && pos.offset >= th.base_offset && pos.offset <= th.base_offset + th.text.len() {
+                            let rel = pos.offset - th.base_offset
+                            let r = if clicks == 2u64 { mdcore.word_range_at(th.text, rel) } else { mdcore.line_range_at(th.text, rel) }
+                            let ds = mdcore.DocSelection {
+                                anchor: mdcore.SelPos { key: pos.key.clone(), offset: th.base_offset + r.start },
+                                head: mdcore.SelPos { key: pos.key.clone(), offset: th.base_offset + r.end },
+                            }
+                            let txt = mdcore.copy_doc_selection(v.tabs.items[ti].doc, ds)
+                            if !txt.is_empty() { HostFfi.clipboard_set(v.host, txt, 1u64) }
+                            v.tabs.items[ti].doc_sel = .Some(move ds)
+                            v.tabs.items[ti].live = .None
+                            v.needs_redraw = true
+                            return
+                        }
+                    }
+                }
+            }
+            // Shift+click extends text selection
+            if (mods & MOD_SHIFT) != 0u64 && v.tabs.items[ti].doc_sel.is_some() {
+                if pick_text_pos(v, px, py) is .Some(pos) {
+                    if std.mem.replace(mut v.tabs.items[ti].doc_sel, .None) is .Some(prev_s) {
+                        v.tabs.items[ti].doc_sel = .Some(mdcore.DocSelection { anchor: prev_s.anchor, head: move pos })
+                        v.needs_redraw = true
+                        return
+                    }
+                }
+            }
+            // Rust parity: mouse-down starts selection cleanly WITHOUT flashing LiveEdit!
+            // If mouse-up happens with empty selection, `pending_live_block` enters seamless live edit!
+            if pick_text_pos(v, px, py) is .Some(tp) {
+                v.tabs.items[ti].doc_sel = .Some(mdcore.DocSelection { anchor: tp.clone(), head: tp })
+                v.selecting_text = true
+            }
+            v.pending_live_block = .Some((row, block, src_start, src_end, px, py))
+            v.needs_redraw = true
+            return
+        }
+        .None => {
+            if v.tabs.items.len() > 0u64 && py >= active_vp_top(v) {
+                let ti = v.tabs.active
+                if v.tabs.items[ti].mode is .Source {
+                    ensure_buffer(mut v.tabs.items[ti])
+                    if source_offset_at(v, ti, px, py) is .Some(off) {
+                        if clicks >= 2u64 {
+                            if v.tabs.items[ti].buf is .Some(b) {
+                                let ln = b.line_at_offset(off)
+                                let ls = b.line_start(ln)
+                                let lt = b.line_text(ln)
+                                let r = if clicks == 2u64 { mdcore.word_range_at(lt, off - ls) } else { mdcore.ByteRange { start: 0u64, end: lt.len() } }
+                                v.tabs.items[ti].anchor = ls + r.start
+                                v.tabs.items[ti].caret = ls + r.end
+                                HostFfi.clipboard_set(v.host, b.text[ls + r.start..ls + r.end].clone(), 1u64)
+                            }
+                        } else {
+                            v.tabs.items[ti].caret = off
+                            if (mods & MOD_SHIFT) == 0u64 { v.tabs.items[ti].anchor = off }
+                            v.selecting_source = true
+                        }
+                        v.needs_redraw = true
+                    }
+                } else {
+                    // Clicking below the last block in Preview enters VirtualLine.AfterFence (`trailing`)!
+                    let vp_top = active_vp_top(v)
+                    let doc_y = py - vp_top + v.tabs.items[ti].scroll_y
+                    if doc_y > v.tabs.items[ti].content_h - 60.0 && v.tabs.items[ti].rows.items.len() > 0u64 {
+                        ensure_buffer(mut v.tabs.items[ti])
+                        if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+                            let eof = b.text.len()
+                            b.vline = .AfterFence { at: eof }
+                            v.tabs.items[ti].caret = eof; v.tabs.items[ti].anchor = eof
+                            v.tabs.items[ti].buf = .Some(move b)
+                            v.tabs.items[ti].live = .Some(LiveEdit {
+                                row: v.tabs.items[ti].rows.items.len(), block: 0u64, src_start: eof, src_end: eof,
+                                in_code_fence: false, list_prefix_len: 0u64, trailing: true,
+                                table_cell: .None, grid_sel: .None,
+                            })
+                            v.needs_redraw = true
+                        }
+                    } else if v.tabs.items[ti].live.is_some() {
+                        v.tabs.items[ti].live = .None
+                        reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+                        v.needs_redraw = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn handle_mouse_move(mut v: Viewer, px: f64, py: f64) needs { HostFfi } {
+    let prev_x = v.hover_x
+    let prev_y = v.hover_y
+    v.hover_x = px
+    v.hover_y = py
+
+    HostFfi.set_cursor(v.host, cursor_at(v, px, py))
+
+    // Track tab hover for 1-second tooltip
+    let cur_tab_hover: Option<u64> = match hit_test_at(v, px, py) {
+        .Some(.TabSelect { index }) => .Some(index),
+        _ => .None,
+    }
+    if cur_tab_hover != v.hover_tab {
+        v.hover_tab = cur_tab_hover
+        v.hover_tab_since_ms = HostFfi.now_ns().to_f64() / 1000000.0
+        v.hover_tooltip_shown = false
+        v.needs_redraw = true
+    }
+
+    // Repaint hover highlights cleanly (toolbar, modals, context menu, code copy, table handles, scrollbar!)
+    let win_w = HostFfi.width(v.host).to_f64()
+    if py < TOOLBAR_H + 30.0 || prev_y < TOOLBAR_H + 30.0
+        || px > win_w - 24.0 || prev_x > win_w - 24.0
+        || v.context_menu.is_some() || v.settings.open || v.dirty_prompt_tab.is_some()
+        || v.dragging_table_row.is_some() || v.dragging_table_col.is_some() {
+        v.needs_redraw = true
+    } else if hit_test_at(v, px, py) != hit_test_at(v, prev_x, prev_y) {
+        v.needs_redraw = true
+    }
+
+    if v.tabs.items.is_empty() { return }
+    let ti = v.tabs.active
+
+    if v.dragging_scrollbar {
+        let vp_top = active_vp_top(v)
+        let vp_h = HostFfi.height(v.host).to_f64() - vp_top
+        let track_h = vp_h - 8.0
+        let thumb = mdcore.scrollbar_thumb(v.tabs.items[ti].scroll_y, vp_h, v.tabs.items[ti].content_h, track_h)
+        let target_top = py - vp_top - 4.0 - v.drag_thumb_offset
+        v.tabs.items[ti].scroll_y = mdcore.scroll_for_thumb_top(target_top, thumb.height, track_h, vp_h, v.tabs.items[ti].content_h)
+        clamp_scroll(mut v, ti)
+        v.needs_redraw = true
+        return
+    }
+
+    // Source view drag-to-select!
+    if v.selecting_source {
+        if source_offset_at(v, ti, px, py) is .Some(off) {
+            if off != v.tabs.items[ti].caret {
+                v.tabs.items[ti].caret = off
+                v.needs_redraw = true
+            }
+        }
+        return
+    }
+
+    // Table drag-to-select rectangular grid!
+    if v.dragging_table_grid is .Some(dg) {
+        if hit_test_at(v, px, py) is .Some(.TableCell { block, row, col }) && block == dg.0 {
+            let hc = mdcore.CellCoord { row, col }
+            if hc != dg.1 {
+                if v.tabs.items[ti].live is .Some(lv) {
+                    v.tabs.items[ti].live = .Some(LiveEdit {
+                        table_cell: .Some(hc),
+                        grid_sel: .Some(mdcore.GridSelection { anchor: dg.1, head: hc }),
+                        ..lv
+                    })
+                    v.needs_redraw = true
+                }
+            }
+        }
+        return
+    }
+
+    // Update live 3px drop indicator while dragging row/col handle!
+    if v.dragging_table_row is .Some(dr) {
+        if hit_test_at(v, px, py) is .Some(.TableCell { block, row, .. }) && block == dr.0 {
+            v.table_drop_target = .Some(row)
+            v.needs_redraw = true
+        }
+        return
+    }
+    if v.dragging_table_col is .Some(dc) {
+        if hit_test_at(v, px, py) is .Some(.TableCell { block, col, .. }) && block == dc.0 {
+            v.table_drop_target = .Some(col)
+            v.needs_redraw = true
+        }
+        return
+    }
+
+    if v.selecting_text && v.tabs.items[ti].doc_sel.is_some() {
+        if pick_text_pos(v, px, py) is .Some(pos) {
+            if std.mem.replace(mut v.tabs.items[ti].doc_sel, .None) is .Some(sel) {
+                let changed = !(pos == sel.head)
+                v.tabs.items[ti].doc_sel = .Some(mdcore.DocSelection { anchor: sel.anchor, head: move pos })
+                if changed { v.needs_redraw = true }
+            }
+        }
+    }
+}
+
+pub fn handle_mouse_up(mut v: Viewer, px: f64, py: f64) needs { std.sys.Fs, HostFfi } {
+    v.dragging_scrollbar = false
+    v.dragging_table_grid = .None
+
+    if v.selecting_source {
+        v.selecting_source = false
+        if v.tabs.items.len() > 0u64 {
+            let ti = v.tabs.active
+            if v.tabs.items[ti].anchor != v.tabs.items[ti].caret {
+                if v.tabs.items[ti].buf is .Some(b) {
+                    let lo = if v.tabs.items[ti].anchor < v.tabs.items[ti].caret { v.tabs.items[ti].anchor } else { v.tabs.items[ti].caret }
+                    let hi = if v.tabs.items[ti].anchor < v.tabs.items[ti].caret { v.tabs.items[ti].caret } else { v.tabs.items[ti].anchor }
+                    HostFfi.clipboard_set(v.host, b.text[lo..hi].clone(), 1u64)
+                }
+            }
+        }
+    }
+
+    let had_drag_sel = false
+    if v.selecting_text {
+        v.selecting_text = false
+        if v.tabs.items.len() > 0u64 {
+            let ti = v.tabs.active
+            if v.tabs.items[ti].doc_sel is .Some(ds) && !ds.is_empty() {
+                had_drag_sel = true
+                let txt = mdcore.copy_doc_selection(v.tabs.items[ti].doc, ds)
+                if !txt.is_empty() { HostFfi.clipboard_set(v.host, txt, 1u64) }
+                v.tabs.items[ti].live = .None
+            }
+        }
+    }
+
+    // Rust parity: enter seamless live editing on click RELEASE only when no drag selection happened!
+    if !had_drag_sel && v.pending_live_block is .Some(pl) {
+        v.pending_live_block = .None
+        if v.tabs.items.len() > 0u64 {
+            let ti = v.tabs.active
+            let row = pl.0
+            let block = pl.1
+            let src_start = pl.2
+            let src_end = pl.3
+            if v.tabs.items[ti].live is .Some(old_lv) && old_lv.row != row {
+                reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+            }
+            ensure_buffer(mut v.tabs.items[ti])
+            if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+                let in_code = block < v.tabs.items[ti].doc.blocks.len() && v.tabs.items[ti].doc.blocks[block] is .Code { .. }
+                let (st, en) = if in_code {
+                    let (cst, cen, is_empty) = code_block_body_range(b, src_start, src_end)
+                    if is_empty { b.vline = .EmptyBody { at: cst } }
+                    (cst, cen)
+                } else {
+                    let s0 = b.clamp_boundary(src_start)
+                    let e0 = b.clamp_boundary(if src_end > s0 { src_end } else { b.line_end(b.line_at_offset(s0)) })
+                    (s0, e0)
+                }
+                let caret_pos = en
+                if pick_text_pos(v, px, py) is .Some(tp) {
+                    let slice = if st <= en && en <= b.text.len() { b.text[st..en].clone() } else { "" }
+                    if in_code {
+                        let cdt = mdcore.build_code_display_text(slice)
+                        caret_pos = b.clamp_boundary(st + cdt.disp_to_src(tp.offset))
+                    } else {
+                        let dt = mdcore.build_display_text_ex(slice, 0u64, 0u64, false, 0u64, false)
+                        caret_pos = b.clamp_boundary(st + dt.disp_to_src(tp.offset))
+                    }
+                }
+                v.tabs.items[ti].caret = caret_pos
+                v.tabs.items[ti].anchor = caret_pos
+                v.tabs.items[ti].doc_sel = .None
+                v.tabs.items[ti].buf = .Some(move b)
+                activate_live_at(mut v.tabs.items[ti], caret_pos)
+                v.needs_redraw = true
+            }
+        }
+    } else {
+        v.pending_live_block = .None
+    }
+
+    if v.dragging_table_row is .Some(pair) {
+        let drop_t = v.table_drop_target
+        v.dragging_table_row = .None
+        v.table_drop_target = .None
+        if drop_t is .Some(target_row) && target_row != pair.1 && v.tabs.items.len() > 0u64 {
+            let ti = v.tabs.active
+            ensure_buffer(mut v.tabs.items[ti])
+            if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+                let st = v.tabs.items[ti].doc.starts[pair.0]
+                let en = v.tabs.items[ti].doc.ends[pair.0]
+                if mdcore.parse_editable_table(b, st, en) is .Some(tbl) {
+                    tbl.move_row(pair.1, target_row)
+                    let _ = tbl.commit(mut b, v.tabs.items[ti].caret)
+                    v.tabs.items[ti].buf = .Some(move b)
+                    reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+                    update_window_title(v)
+                    v.needs_redraw = true
+                } else {
+                    v.tabs.items[ti].buf = .Some(move b)
+                }
+            }
+        }
+        v.needs_redraw = true
+    }
+    if v.dragging_table_col is .Some(pair) {
+        let drop_t = v.table_drop_target
+        v.dragging_table_col = .None
+        v.table_drop_target = .None
+        if drop_t is .Some(target_col) && target_col != pair.1 && v.tabs.items.len() > 0u64 {
+            let ti = v.tabs.active
+            ensure_buffer(mut v.tabs.items[ti])
+            if std.mem.replace(mut v.tabs.items[ti].buf, .None) is .Some(b) {
+                let st = v.tabs.items[ti].doc.starts[pair.0]
+                let en = v.tabs.items[ti].doc.ends[pair.0]
+                if mdcore.parse_editable_table(b, st, en) is .Some(tbl) {
+                    tbl.move_col(pair.1, target_col)
+                    let _ = tbl.commit(mut b, v.tabs.items[ti].caret)
+                    v.tabs.items[ti].buf = .Some(move b)
+                    reparse_tab(mut v.tabs.items[ti], v.prefs.zoom_scale())
+                    update_window_title(v)
+                    v.needs_redraw = true
+                } else {
+                    v.tabs.items[ti].buf = .Some(move b)
+                }
+            }
+        }
+        v.needs_redraw = true
+    }
+}
+
+pub fn handle_wheel(mut v: Viewer, mods: u64, dx: f64, dy: f64, precise: bool) needs { HostFfi } {
+    // Dismiss image completion on wheel scroll (Rust parity!)
+    if v.completion.is_some() {
+        v.completion = .None
+        v.needs_redraw = true
+    }
+
+    // Scroll Settings modal / font picker when open!
+    if v.settings.open {
+        let step = if precise { dy } else { dy * mdcore.WHEEL_PX_PER_LINE }
+        if v.settings.font_picker_target != 0u8 {
+            v.settings.font_scroll_y = v.settings.font_scroll_y + step
+            if v.settings.font_scroll_y < 0.0 { v.settings.font_scroll_y = 0.0 }
+        } else {
+            v.settings.scroll_y = v.settings.scroll_y + step
+            if v.settings.scroll_y < 0.0 { v.settings.scroll_y = 0.0 }
+            if v.settings.scroll_y > 460.0 { v.settings.scroll_y = 460.0 }
+        }
+        v.needs_redraw = true
+        return
+    }
+
+    if v.tabs.items.is_empty() { return }
+
+    // Ctrl + wheel zooms document (with 40px accumulator on precise touchpad!)
+    if (mods & MOD_CTRL) != 0u64 {
+        if precise {
+            v.zoom_wheel_accum = v.zoom_wheel_accum + dy
+            if v.zoom_wheel_accum <= -40.0 {
+                v.zoom_wheel_accum = 0.0
+                v.prefs.zoom_step(10i64)
+                for t in mut v.tabs.items { t.row_heights.clear(); t.row_y.clear() }
+                v.needs_redraw = true
+            } else if v.zoom_wheel_accum >= 40.0 {
+                v.zoom_wheel_accum = 0.0
+                v.prefs.zoom_step(-10i64)
+                for t in mut v.tabs.items { t.row_heights.clear(); t.row_y.clear() }
+                v.needs_redraw = true
+            }
+        } else if dy != 0.0 {
+            let delta: i64 = if dy < 0.0 { 10i64 } else { -10i64 }
+            v.prefs.zoom_step(delta)
+            for t in mut v.tabs.items { t.row_heights.clear(); t.row_y.clear() }
+            v.needs_redraw = true
+        }
+        return
+    }
+
+    let ti = v.tabs.active
+    // Horizontal scroll: Source view OR hovered code block in Preview!
+    if (mods & MOD_SHIFT) != 0u64 || (dx != 0.0 && dy == 0.0) {
+        let hdelta = if dx != 0.0 { dx } else { dy }
+        let step = if precise { hdelta } else { hdelta * mdcore.HORIZONTAL_PX_PER_LINE }
+        if v.tabs.items[ti].mode is .Source {
+            let nx = v.tabs.items[ti].scroll_x + step
+            v.tabs.items[ti].scroll_x = if nx < 0.0 { 0.0 } else { nx }
+            v.needs_redraw = true
+        } else if hit_test_at(v, v.hover_x, v.hover_y) is .Some(.PreviewBlock { block, .. }) {
+            if block < v.tabs.items[ti].doc.blocks.len() && v.tabs.items[ti].doc.blocks[block] is .Code { .. } {
+                let cur = v.tabs.items[ti].code_scroll_x.get(block) ?? 0.0
+                let nx = cur + step
+                v.tabs.items[ti].code_scroll_x.insert(block, if nx < 0.0 { 0.0 } else { nx })
+                v.needs_redraw = true
+            }
+        }
+        return
+    }
+
+    if dy == 0.0 { return }
+
+    let now_ms = HostFfi.now_ns().to_f64() / 1000000.0
+    let vp_h = HostFfi.height(v.host).to_f64() - active_vp_top(v)
+    let max_y = if v.tabs.items[ti].content_h > vp_h { v.tabs.items[ti].content_h - vp_h } else { 0.0 }
+
+    if precise {
+        // Direct 1:1 touchpad tracking + 100ms sliding velocity window for exponential fling on lift!
+        v.tabs.items[ti].motion.touchpad(dy, now_ms)
+        v.tabs.items[ti].scroll_y = v.tabs.items[ti].scroll_y + dy
+        clamp_scroll(mut v, ti)
+    } else {
+        // Discrete mouse wheel: `dy` is in lines (3.0 lines/notch * 32px/line = 96px/notch),
+        // 90ms cubic ease-out glide with 25% immediate step and edge limit (exact mdeditor-rs parity)!
+        let px_delta = dy * mdcore.WHEEL_PX_PER_LINE
+        v.tabs.items[ti].motion.limit(v.tabs.items[ti].scroll_y, max_y)
+        v.tabs.items[ti].motion.wheel(px_delta, now_ms)
+    }
+    v.needs_redraw = true
+}
+
+/// Main event loop for the Viewer.
+pub fn run_viewer_loop(mut v: Viewer) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, HostFfi } {
+    render_viewer(mut v)
+
+    while !v.should_quit {
+        let now_ms = HostFfi.now_ns().to_f64() / 1000000.0
+        let animating = false
+        if v.tabs.items.len() > 0u64 {
+            let ti = v.tabs.active
+            if v.tabs.items[ti].motion.is_active() {
+                let was_fling = v.tabs.items[ti].motion.is_fling()
+                let prev_y = v.tabs.items[ti].scroll_y
+                let step = v.tabs.items[ti].motion.advance(now_ms)
+                if step != 0.0 {
+                    v.tabs.items[ti].scroll_y = v.tabs.items[ti].scroll_y + step
+                    clamp_scroll(mut v, ti)
+                    if was_fling && v.tabs.items[ti].scroll_y == prev_y {
+                        // Fling hit top/bottom edge: stop immediately!
+                        v.tabs.items[ti].motion.stop()
+                    } else {
+                        v.needs_redraw = true
+                    }
+                }
+                if v.tabs.items[ti].motion.is_active() {
+                    animating = true
+                }
+            }
+            // Clear 1s code-copy checkmark timer automatically!
+            if v.tabs.items[ti].copied_code_block.is_some() && now_ms >= v.tabs.items[ti].copied_code_until_ms {
+                v.tabs.items[ti].copied_code_block = .None
+                v.needs_redraw = true
+            }
+        }
+        // Trigger 1-second tab hover tooltip redraw automatically!
+        if v.hover_tab.is_some() && !v.hover_tooltip_shown && (now_ms - v.hover_tab_since_ms >= 1000.0) {
+            v.needs_redraw = true
+        }
+        if v.graphics.tick_animations(now_ms) {
+            v.needs_redraw = true
+            animating = true
+        }
+        poll_live_reload(mut v, now_ms)
+
+        if v.needs_redraw {
+            v.needs_redraw = false
+            render_viewer(mut v)
+            if v.should_quit { break }
+        }
+
+        let wait_ms: u64 = if animating { 8u64 } else { 50u64 }
+        let ev = HostFfi.poll_event(v.host, wait_ms)
+        while ev != EV_NONE {
+            match ev {
+                1u64 => {
+                    v.pending_close = .CloseWindow
+                    resume_pending_close(mut v)
+                }
+                2u64 => {
+                    for t in mut v.tabs.items {
+                        t.row_heights.clear()
+                        t.row_y.clear()
+                    }
+                    v.needs_redraw = true
+                }
+                3u64 => { v.needs_redraw = true }
+                4u64 => {
+                    handle_mouse_down(
+                        mut v,
+                        HostFfi.ev_button(v.host),
+                        HostFfi.ev_clicks(v.host),
+                        HostFfi.ev_mods(v.host),
+                        HostFfi.ev_x(v.host),
+                        HostFfi.ev_y(v.host),
+                    )
+                }
+                5u64 => {
+                    handle_mouse_up(mut v, HostFfi.ev_x(v.host), HostFfi.ev_y(v.host))
+                }
+                6u64 => {
+                    handle_mouse_move(mut v, HostFfi.ev_x(v.host), HostFfi.ev_y(v.host))
+                }
+                7u64 => {
+                    handle_wheel(
+                        mut v,
+                        HostFfi.ev_mods(v.host),
+                        HostFfi.ev_dx(v.host),
+                        HostFfi.ev_dy(v.host),
+                        HostFfi.ev_precise(v.host) != 0u64,
+                    )
+                }
+                8u64 => {
+                    let t_now = HostFfi.now_ns().to_f64() / 1000000.0
+                    if v.tabs.items.len() > 0u64 {
+                        let ti = v.tabs.active
+                        v.tabs.items[ti].motion.end_touchpad(t_now)
+                        if v.tabs.items[ti].motion.is_active() {
+                            v.needs_redraw = true
+                        }
+                    }
+                }
+                9u64 => {
+                    let k = host_ev_key_str(v.host)
+                    let txt = host_ev_text_str(v.host)
+                    handle_key_down(mut v, HostFfi.ev_mods(v.host), k, txt)
+                }
+                10u64 | 11u64 | 12u64 => {
+                    let path = host_ev_text_str(v.host)
+                    if !path.is_empty() {
+                        open_or_activate_path(mut v, path, true)
+                    } else {
+                        v.needs_redraw = true
+                    }
+                }
+                13u64 => {
+                    let path = host_ev_text_str(v.host)
+                    let target_tid = v.save_dialog_tab_id
+                    v.save_dialog_tab_id = .None
+                    if !path.is_empty() && v.tabs.items.len() > 0u64 {
+                        let target_ix = v.tabs.active
+                        if target_tid is .Some(tid) {
+                            for i in 0u64..v.tabs.items.len() {
+                                if v.tabs.items[i].id == tid { target_ix = i; break }
+                            }
+                        }
+                        let ok = save_tab_to(mut v, target_ix, path, true)
+                        if ok {
+                            v.dirty_prompt_tab = .None
+                            resume_pending_close(mut v)
+                        }
+                    }
+                }
+                16u64 => {
+                    // EV_MOUSE_LEAVE -> clear hover state cleanly
+                    v.hover_x = -1.0
+                    v.hover_y = -1.0
+                    v.hover_tab = .None
+                    v.hover_tooltip_shown = false
+                    v.needs_redraw = true
+                }
+                _ => (),
+            }
+            if v.should_quit { break }
+            ev = HostFfi.poll_event(v.host, 0u64)
+        }
+    }
+}

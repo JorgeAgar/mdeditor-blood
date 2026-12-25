@@ -1,0 +1,91 @@
+namespace mdcore
+
+pub struct Tabs<T> {
+    pub items: Vec<T>
+    pub active: u64
+}
+
+pub fn Tabs.new<T>() -> Tabs<T> {
+    Tabs { items: Vec.new<T>(), active: 0u64 }
+}
+
+pub fn Tabs.len<T>(t: Tabs<T>) -> u64 {
+    t.items.len()
+}
+
+pub fn Tabs.is_empty<T>(t: Tabs<T>) -> bool {
+    t.items.is_empty()
+}
+
+pub fn Tabs.push<T>(mut t: Tabs<T>, move item: T) -> u64 {
+    let idx = t.items.len()
+    t.items.push(move item)
+    t.active = idx
+    idx
+}
+
+pub fn Tabs.select<T>(mut t: Tabs<T>, idx: u64) -> bool {
+    if idx < t.items.len() {
+        t.active = idx
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Tabs.next<T>(mut t: Tabs<T>) {
+    let n = t.items.len()
+    if n > 1u64 {
+        t.active = (t.active + 1u64) % n
+    }
+}
+
+pub fn Tabs.prev<T>(mut t: Tabs<T>) {
+    let n = t.items.len()
+    if n > 1u64 {
+        t.active = if t.active == 0u64 { n - 1u64 } else { t.active - 1u64 }
+    }
+}
+
+pub fn Tabs.close<T: std.Storable>(mut t: Tabs<T>, idx: u64) -> bool {
+    let n = t.items.len()
+    if idx >= n { return false }
+    let old_items = std.mem.replace(mut t.items, Vec.new<T>())
+    let next_items: Vec<T> = Vec.with_capacity<T>(n - 1u64)
+    let cur: u64 = 0u64
+    for item in move old_items {
+        if cur != idx {
+            next_items.push(move item)
+        }
+        cur = cur + 1u64
+    }
+    t.items = move next_items
+    let new_n = t.items.len()
+    if new_n == 0u64 {
+        t.active = 0u64
+    } else if idx < t.active {
+        t.active = t.active - 1u64
+    } else if t.active >= new_n {
+        t.active = new_n - 1u64
+    }
+    true
+}
+
+/// Truncate tab title to at most `limit` Unicode scalars (4..=255), ending with `...` when truncated.
+pub fn truncate_tab_title(title: str, limit: u64) -> str {
+    let cap = if limit < 4u64 { 4u64 } else if limit > 255u64 { 255u64 } else { limit }
+    let total = std.text.char_count(title)
+    if total <= cap { return title.clone() }
+    let keep = cap - 3u64
+    let cut_byte: u64 = 0u64
+    let seen: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < title.len() && seen < keep {
+        let dec = std.text.decode_char(title, pos)
+        pos = pos + dec.len
+        cut_byte = pos
+        seen = seen + 1u64
+    }
+    let head = title[0u64..cut_byte].clone()
+    "${head}..."
+}

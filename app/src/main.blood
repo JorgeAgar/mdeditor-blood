@@ -1,0 +1,166 @@
+namespace mdeditor
+
+priv fn resolve_ipc_dir() -> str needs { std.sys.Env, HostFfi } {
+    if mdcore.runtime_dir(std.sys.Env.var("XDG_RUNTIME_DIR")) is .Some(d) {
+        return d
+    }
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    mdcore.fallback_dir(tmp, HostFfi.get_uid())
+}
+
+priv fn make_abs_paths(paths: [str]) -> Vec<str> needs { std.sys.Env, HostFfi } {
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    let out: Vec<str> = Vec.with_capacity<str>(paths.len())
+    for p in paths {
+        if p.starts_with("/") {
+            out.push(host_realpath_str(p))
+        } else {
+            out.push(host_realpath_str(std.path.normalize(std.path.join(cwd, p))))
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, mdeditor.HostFfi } {
+        let start_ns = HostFfi.now_ns()
+        let args = std.os.args()
+        match mdcore.parse_args(args.view_of()) {
+            .Help => {
+                let hb: [u8] = mdcore.HELP_TEXT
+                let _ = try { std.sys.Stdio.write_out(hb)? } catch { _ => () }
+                return 0u8
+            }
+            .Version => {
+                let vb: [u8] = "mdeditor ${mdcore.VERSION}\n"
+                let _ = try { std.sys.Stdio.write_out(vb)? } catch { _ => () }
+                return 0u8
+            }
+            .Run { standalone, paths } => {
+                let ipc_handle: u64 = 0u64
+                if !standalone {
+                    let ipc_dir = resolve_ipc_dir()
+                    let abs_paths = make_abs_paths(paths.view_of())
+                    if mdcore.encode_paths(abs_paths.view_of()) is .Some(msg) {
+                        if HostFfi.ipc_try_send(ipc_dir, msg.view_of()) != 0u64 {
+                            return 0u8
+                        }
+                        ipc_handle = HostFfi.ipc_bind(ipc_dir)
+                        if ipc_handle == 0u64 {
+                            if HostFfi.ipc_try_send(ipc_dir, msg.view_of()) != 0u64 {
+                                return 0u8
+                            }
+                        }
+                    }
+                }
+                defer {
+                    if ipc_handle != 0u64 { HostFfi.ipc_close(ipc_handle) }
+                }
+
+                let trace_mode: u8 = match std.sys.Env.var("MDVIEW_TRACE_STARTUP") {
+                    .Some(s) if s == "quit" => 2u8,
+                    .Some(s) if !s.is_empty() && s != "0" => 1u8,
+                    _ => 0u8,
+                }
+                let headless: u64 = match std.sys.Env.var("MDVIEW_HEADLESS") {
+                    .Some(s) if !s.is_empty() && s != "0" => 1u64,
+                    _ => 0u64,
+                }
+
+                let prefs = load_preferences()
+                let sys_dark = HostFfi.system_dark() != 0u64
+                let theme = resolve_theme(prefs.theme, sys_dark)
+                let cwd = std.sys.Env.var("PWD") ?? "."
+
+                // Rust parity: start with 0 tabs when launched with no file args (shows empty state),
+                // and silently skip directories on CLI startup!
+                let tabs = mdcore.Tabs.new<Tab>()
+                let next_id: u64 = 1u64
+                for p in paths {
+                    let norm = host_realpath_str(p)
+                    let st = host_stat(norm)
+                    if st.exists && st.is_dir { continue }
+                    let tab = load_tab_from_path(next_id, norm)
+                    next_id = next_id + 1u64
+                    let _ = tabs.push(move tab)
+                }
+
+                let init_title = if tabs.items.len() > 0u64 {
+                    "${tabs.items[tabs.active].title} — mdeditor"
+                } else {
+                    "mdeditor"
+                }
+
+                let host = HostFfi.open(920u64, 1040u64, init_title, headless)
+                if host == 0u64 {
+                    std.sys.Stdio.eprintln("mdeditor: failed to open window")
+                    return 2u8
+                }
+                defer HostFfi.close(host)
+
+                if ipc_handle != 0u64 {
+                    HostFfi.ipc_attach(host, ipc_handle)
+                }
+                apply_fonts(host, prefs)
+
+                let viewer = Viewer {
+                    host,
+                    ipc: ipc_handle,
+                    next_tab_id: next_id,
+                    tabs: move tabs,
+                    prefs: move prefs,
+                    system_dark: sys_dark,
+                    theme,
+                    graphics: GraphicsCache.new(),
+                    hits: Vec.with_capacity<HitRect>(128u64),
+                    text_hits: Vec.with_capacity<TextHit>(64u64),
+                    yank: "",
+                    last_open_dir: cwd,
+                    tab_scroll_x: 0.0,
+                    hover_x: -1.0,
+                    hover_y: -1.0,
+                    hover_tab: .None,
+                    hover_tab_since_ms: 0.0,
+                    hover_tooltip_shown: false,
+                    dragging_scrollbar: false,
+                    drag_thumb_offset: 0.0,
+                    selecting_text: false,
+                    selecting_source: false,
+                    pending_live_block: .None,
+                    dragging_table_grid: .None,
+                    dragging_table_row: .None,
+                    dragging_table_col: .None,
+                    table_drop_target: .None,
+                    context_menu: .None,
+                    completion: .None,
+                    settings: SettingsModal {
+                        open: false,
+                        draft: mdcore.Preferences.default(),
+                        prev_theme_mode: .System,
+                        font_picker_target: 0u8,
+                        font_filter: "",
+                        font_scroll_y: 0.0,
+                        all_fonts: Vec.new<str>(),
+                        recording_keybind: .None,
+                        scroll_y: 0.0,
+                        error_msg: .None,
+                    },
+                    dirty_prompt_tab: .None,
+                    dirty_prompt_error: .None,
+                    save_dialog_tab_id: .None,
+                    pending_close: .None,
+                    last_poll_mtime_ms: 0.0,
+                    zoom_wheel_accum: 0.0,
+                    needs_redraw: false,
+                    should_quit: false,
+                    trace_startup: trace_mode,
+                    start_ns,
+                    first_frame_done: false,
+                }
+
+                run_viewer_loop(mut viewer)
+                0u8
+            }
+        }
+    }
+}

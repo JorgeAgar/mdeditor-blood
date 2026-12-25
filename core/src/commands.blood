@@ -1,0 +1,570 @@
+namespace mdcore
+
+/// Skip leading UTF-8 BOM (`\u{feff}`, 3 bytes) if present.
+pub fn bom_len(s: str) -> u64 {
+    let b: [u8] = s
+    if b.len() >= 3u64 && b[0u64] == 0xefu8 && b[1u64] == 0xbbu8 && b[2u64] == 0xbfu8 { 3u64 } else { 0u64 }
+}
+
+/// Extract leading blockquote prefix (`> `, `> > `, etc.) preserving original spacing.
+/// Strips leading BOM, allows up to 3 spaces before `>`, accepts `' '` or `'\t'` after `>`.
+/// Returns `(prefix_byte_len, quote_depth)`.
+pub fn quote_prefix(line: str) -> (u64, u64) {
+    let b: [u8] = line
+    let n = b.len()
+    let i: u64 = bom_len(line)
+    let depth: u64 = 0u64
+    let last_end: u64 = i
+    while i < n {
+        let p = i
+        let sp: u64 = 0u64
+        while p < n && b[p] == ' ' && sp < 3u64 { p = p + 1u64; sp = sp + 1u64 }
+        if p < n && b[p] == '>' {
+            depth = depth + 1u64
+            p = p + 1u64
+            if p < n && (b[p] == ' ' || b[p] == '\t') { p = p + 1u64 }
+            last_end = p
+            i = p
+        } else {
+            break
+        }
+    }
+    (if depth > 0u64 { last_end } else { bom_len(line) }, depth)
+}
+
+/// Remove one blockquote level from a quote prefix string.
+priv fn pop_one_quote_level(prefix: str) -> str {
+    let b: [u8] = prefix
+    let i = b.len()
+    while i > 0u64 && b[i - 1u64] != '>' { i = i - 1u64 }
+    if i == 0u64 { return "" }
+    let j = i - 1u64
+    while j > 0u64 && b[j - 1u64] == ' ' { j = j - 1u64 }
+    if j == 0u64 { "" } else { prefix[0u64..j].clone() }
+}
+
+/// Parse list marker after leading indentation: bullet (`- `, `* `, `+ `), task (`- [ ] `, `- [x] `),
+/// or ordered (`1. `, `2) `). Returns `(indent_len, marker_end_len, next_marker, is_empty_content)`.
+pub fn parse_list_marker(rest: str) -> Option<(u64, u64, str, bool)> {
+    let b: [u8] = rest
+    let n = b.len()
+    let indent: u64 = 0u64
+    while indent < n && (b[indent] == ' ' || b[indent] == '\t') { indent = indent + 1u64 }
+    if indent >= n { return .None }
+    let ind_str = rest[0u64..indent].clone()
+    let c = b[indent]
+
+    // Unordered / Task list
+    if (c == '-' || c == '*' || c == '+') && indent + 1u64 < n && (b[indent + 1u64] == ' ' || b[indent + 1u64] == '\t') {
+        let after_bullet = indent + 2u64
+        if after_bullet + 3u64 <= n && b[after_bullet] == '['
+            && (b[after_bullet + 1u64] == ' ' || b[after_bullet + 1u64] == 'x' || b[after_bullet + 1u64] == 'X')
+            && b[after_bullet + 2u64] == ']'
+            && (after_bullet + 3u64 == n || b[after_bullet + 3u64] == ' ' || b[after_bullet + 3u64] == '\t') {
+            let end_task = if after_bullet + 3u64 < n { after_bullet + 4u64 } else { after_bullet + 3u64 }
+            let tail = rest[end_task..n].trim()
+            let ch_s = rest[indent..indent + 1u64].clone()
+            return .Some((indent, end_task, "${ind_str}${ch_s} [ ] ", tail.is_empty()))
+        }
+        let tail = rest[after_bullet..n].trim()
+        let ch_s = rest[indent..indent + 1u64].clone()
+        return .Some((indent, after_bullet, "${ind_str}${ch_s} ", tail.is_empty()))
+    }
+
+    // Ordered list
+    if c >= '0' && c <= '9' {
+        let j = indent
+        let num: u64 = 0u64
+        while j < n && b[j] >= '0' && b[j] <= '9' && (j - indent) < 9u64 {
+            num = num * 10u64 + (b[j] - '0').to_u64()
+            j = j + 1u64
+        }
+        if j + 1u64 < n && (b[j] == '.' || b[j] == ')') && (b[j + 1u64] == ' ' || b[j + 1u64] == '\t') {
+            let after = j + 2u64
+            let delim = rest[j..j + 1u64].clone()
+            let tail = rest[after..n].trim()
+            let next_num = num + 1u64
+            return .Some((indent, after, "${ind_str}${next_num}${delim} ", tail.is_empty()))
+        }
+    }
+    .None
+}
+
+/// Smart Home target: toggles between first content byte (after quote + list prefix) and `line_start`.
+pub fn cmd_smart_home(buf: Buffer, caret: u64, in_code: bool) -> u64 {
+    let ln = buf.line_at_offset(caret)
+    let ls = buf.line_start(ln)
+    if in_code { return ls }
+    let line = buf.line_text(ln)
+    let (qlen, _) = quote_prefix(line)
+    let content_off = qlen
+    let after_q = line[qlen..line.len()].clone()
+    if parse_list_marker(after_q) is .Some(lm) {
+        content_off = qlen + lm.1
+    } else {
+        let lb: [u8] = line
+        while content_off < lb.len() && (lb[content_off] == ' ' || lb[content_off] == '\t') {
+            content_off = content_off + 1u64
+        }
+    }
+    let target = ls + content_off
+    if caret == target { ls } else { target }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EditResult {
+    pub anchor: u64
+    pub head: u64
+}
+
+priv fn count_stars_before(b: [u8], pos: u64) -> u64 {
+    let c: u64 = 0u64
+    while pos > c && b[pos - 1u64 - c] == '*' { c = c + 1u64 }
+    c
+}
+priv fn count_stars_at(b: [u8], pos: u64) -> u64 {
+    let c: u64 = 0u64
+    while pos + c < b.len() && b[pos + c] == '*' { c = c + 1u64 }
+    c
+}
+
+/// Toggle inline Markdown wrap (`**` for bold, `*` for italic, `` ` `` for code) around selection.
+/// Handles combined `***bold+italic***` cleanly (matching `mdeditor-rs`).
+pub fn cmd_toggle_wrap(mut buf: Buffer, anchor: u64, head: u64, delim: str) -> EditResult {
+    let lo = if anchor <= head { anchor } else { head }
+    let hi = if anchor <= head { head } else { anchor }
+    let dlen = delim.len()
+    let b: [u8] = buf.text
+
+    if lo == hi && hi + dlen <= b.len() && buf.text[hi..hi + dlen] == delim {
+        if delim == "*" {
+            let rs = count_stars_at(b, hi)
+            if (rs & 1u64) == 1u64 {
+                return EditResult { anchor: hi + 1u64, head: hi + 1u64 }
+            }
+        } else {
+            return EditResult { anchor: hi + dlen, head: hi + dlen }
+        }
+    }
+
+    if lo >= dlen && hi + dlen <= b.len() {
+        let can_unwrap = if delim == "*" {
+            (count_stars_before(b, lo) & 1u64) == 1u64 && (count_stars_at(b, hi) & 1u64) == 1u64
+        } else if delim == "**" {
+            count_stars_before(b, lo) >= 2u64 && count_stars_at(b, hi) >= 2u64
+        } else {
+            buf.text[lo - dlen..lo] == delim && buf.text[hi..hi + dlen] == delim
+        }
+        if can_unwrap {
+            let inner = buf.text[lo..hi].clone()
+            let _ = buf.edit(lo - dlen, hi + dlen, inner, head, false)
+            return EditResult { anchor: lo - dlen, head: hi - dlen }
+        }
+    }
+
+    if hi - lo >= dlen * 2u64 {
+        let s = buf.text[lo..hi].clone()
+        let unwrap_inner = if delim == "*" {
+            let sb: [u8] = s
+            (count_stars_at(sb, 0u64) & 1u64) == 1u64 && (count_stars_before(sb, sb.len()) & 1u64) == 1u64
+        } else {
+            s.starts_with(delim) && s.ends_with(delim)
+        }
+        if unwrap_inner {
+            let inner = s[dlen..s.len() - dlen].clone()
+            let _ = buf.edit(lo, hi, inner, head, false)
+            return EditResult { anchor: lo, head: hi - dlen * 2u64 }
+        }
+    }
+
+    let inner = buf.text[lo..hi].clone()
+    let wrapped = "${delim}${inner}${delim}"
+    let _ = buf.edit(lo, hi, wrapped, head, false)
+    EditResult { anchor: lo + dlen, head: hi + dlen }
+}
+
+/// `Ctrl+K` link insertion: wraps selection as `[selection](|)` with caret inside `()`, matching `mdeditor-rs`.
+pub fn cmd_insert_link(mut buf: Buffer, anchor: u64, head: u64) -> EditResult {
+    let lo = if anchor <= head { anchor } else { head }
+    let hi = if anchor <= head { head } else { anchor }
+    if lo == hi {
+        let _ = buf.edit(lo, hi, "[]()", head, false)
+        return EditResult { anchor: lo + 1u64, head: lo + 1u64 }
+    }
+    let inner = buf.text[lo..hi].clone()
+    let rep = "[${inner}]()"
+    let _ = buf.edit(lo, hi, rep, head, false)
+    let url_pos = lo + 1u64 + inner.len() + 2u64
+    EditResult { anchor: url_pos, head: url_pos }
+}
+
+/// Auto-closing partner for opening brackets / Markdown delimiters (matches `mdeditor-rs`: NO `~`).
+pub fn closing_partner(ch: str) -> Option<str> {
+    match ch {
+        "(" => .Some(")"),
+        "[" => .Some("]"),
+        "{" => .Some("}"),
+        "\"" => .Some("\""),
+        "`" => .Some("`"),
+        "*" => .Some("*"),
+        "_" => .Some("_"),
+        _ => .None,
+    }
+}
+
+priv fn is_ascii_alnum_b(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn should_double_delim(line_before: str, line_after: str, ch: u8) -> bool {
+    let bb: [u8] = line_before
+    let ab: [u8] = line_after
+    let left_run: u64 = 0u64
+    while left_run < bb.len() && bb[bb.len() - 1u64 - left_run] == ch { left_run = left_run + 1u64 }
+    let right_run: u64 = 0u64
+    while right_run < ab.len() && ab[right_run] == ch { right_run = right_run + 1u64 }
+    if left_run == 0u64 || left_run != right_run || left_run >= 3u64 { return false }
+    if bb.len() > left_run && is_ascii_alnum_b(bb[bb.len() - 1u64 - left_run]) { return false }
+    true
+}
+
+/// Insert typed text with full `mdeditor-rs` auto-pairing, selection wrapping, pair upgrading, and bullet space shortcut.
+pub fn cmd_insert_text(mut buf: Buffer, anchor: u64, head: u64, text: str, auto_pair: bool) -> EditResult {
+    if !(buf.vline is .None) {
+        if buf.materialize_vline(text, head) is .Some(pos) {
+            return EditResult { anchor: pos, head: pos }
+        }
+    }
+    let lo = if anchor <= head { anchor } else { head }
+    let hi = if anchor <= head { head } else { anchor }
+
+    if auto_pair && lo < hi && text.len() == 1u64 {
+        if closing_partner(text) is .Some(close) {
+            let inner = buf.text[lo..hi].clone()
+            let rep = "${text}${inner}${close}"
+            let _ = buf.edit(lo, hi, rep, head, false)
+            return EditResult { anchor: lo + 1u64, head: hi + 1u64 }
+        }
+    }
+
+    if auto_pair && lo == hi && text.len() == 1u64 {
+        let ln = buf.line_at_offset(lo)
+        let ls = buf.line_start(ln)
+        let le = buf.line_end(ln)
+        let before = if lo > ls { buf.text[ls..lo].clone() } else { "" }
+        let after = if lo < le { buf.text[lo..le].clone() } else { "" }
+
+        if text == " " && before.ends_with("*") && after.starts_with("*") && should_double_delim(before, after, '*') {
+            let bb: [u8] = before
+            if bb.len() == 1u64 || bb[bb.len() - 2u64] != '*' {
+                let _ = buf.edit(lo, lo + 1u64, " ", head, false)
+                return EditResult { anchor: lo + 1u64, head: lo + 1u64 }
+            }
+        }
+
+        if (text == "*" || text == "_" || text == "`") && after.starts_with(text) {
+            let tb: [u8] = text
+            if should_double_delim(before, after, tb[0u64]) {
+                let both = "${text}${text}"
+                let _ = buf.edit(lo, lo, both, head, false)
+                return EditResult { anchor: lo + 1u64, head: lo + 1u64 }
+            }
+        }
+
+        if lo < buf.text.len() {
+            let next_ch = buf.text[lo..lo + 1u64].clone()
+            if (text == ")" || text == "]" || text == "}" || text == "\"" || text == "`" || text == "*" || text == "_") && next_ch == text {
+                return EditResult { anchor: lo + 1u64, head: lo + 1u64 }
+            }
+        }
+
+        if closing_partner(text) is .Some(close) {
+            let after_ok = if after.is_empty() {
+                true
+            } else {
+                let ab: [u8] = after
+                let nc = ab[0u64]
+                nc == ' ' || nc == '\t' || nc == ')' || nc == ']' || nc == '}' || nc == '.' || nc == ',' || nc == ';' || nc == ':' || nc == '!' || nc == '?'
+            }
+            let before_ok = if text == "*" || text == "_" {
+                let bb: [u8] = before
+                bb.is_empty() || !is_ascii_alnum_b(bb[bb.len() - 1u64])
+            } else {
+                true
+            }
+            if after_ok && before_ok {
+                let both = "${text}${close}"
+                let _ = buf.edit(lo, hi, both, head, false)
+                return EditResult { anchor: lo + 1u64, head: lo + 1u64 }
+            }
+        }
+    }
+    let after = buf.edit(lo, hi, text, head, lo == hi && text.len() <= 4u64)
+    EditResult { anchor: after, head: after }
+}
+
+/// Backspace handling: deletes selection, or deletes empty auto-pair, or previous char.
+pub fn cmd_backspace(mut buf: Buffer, anchor: u64, head: u64) -> EditResult {
+    if !(buf.vline is .None) {
+        buf.vline = .None
+        return EditResult { anchor: head, head }
+    }
+    let lo = if anchor <= head { anchor } else { head }
+    let hi = if anchor <= head { head } else { anchor }
+    if lo < hi {
+        let after = buf.edit(lo, hi, "", head, false)
+        return EditResult { anchor: after, head: after }
+    }
+    if lo == 0u64 { return EditResult { anchor: 0u64, head: 0u64 } }
+    if lo < buf.text.len() {
+        let prev = buf.prev_char(lo)
+        let left_ch = buf.text[prev..lo].clone()
+        let next = buf.next_char(lo)
+        let right_ch = buf.text[lo..next].clone()
+        if closing_partner(left_ch) is .Some(want) && want == right_ch {
+            let after = buf.edit(prev, next, "", head, false)
+            return EditResult { anchor: after, head: after }
+        }
+    }
+    let prev = buf.prev_char(lo)
+    let after = buf.edit(prev, lo, "", head, true)
+    EditResult { anchor: after, head: after }
+}
+
+/// Delete forward handling.
+pub fn cmd_delete(mut buf: Buffer, anchor: u64, head: u64) -> EditResult {
+    if !(buf.vline is .None) { return EditResult { anchor: head, head } }
+    let lo = if anchor <= head { anchor } else { head }
+    let hi = if anchor <= head { head } else { anchor }
+    if lo < hi {
+        let after = buf.edit(lo, hi, "", head, false)
+        return EditResult { anchor: after, head: after }
+    }
+    if lo >= buf.text.len() { return EditResult { anchor: lo, head: lo } }
+    let next = buf.next_char(lo)
+    let after = buf.edit(lo, next, "", head, false)
+    EditResult { anchor: after, head: after }
+}
+
+/// `Ctrl+Backspace`: delete word left (stopping at `min_bound` for fence/cell protection).
+pub fn cmd_delete_word_left(mut buf: Buffer, anchor: u64, head: u64, min_bound: u64) -> EditResult {
+    let lo = if anchor <= head { anchor } else { head }
+    let hi = if anchor <= head { head } else { anchor }
+    if lo < hi {
+        let after = buf.edit(lo, hi, "", head, false)
+        return EditResult { anchor: after, head: after }
+    }
+    let target = buf.word_left(lo)
+    let clamped = if target < min_bound { min_bound } else { target }
+    if clamped < lo {
+        let after = buf.edit(clamped, lo, "", head, false)
+        EditResult { anchor: after, head: after }
+    } else {
+        EditResult { anchor: lo, head: lo }
+    }
+}
+
+/// `Ctrl+Delete`: delete word right (stopping at `max_bound` for fence/cell protection).
+pub fn cmd_delete_word_right(mut buf: Buffer, anchor: u64, head: u64, max_bound: u64) -> EditResult {
+    let lo = if anchor <= head { anchor } else { head }
+    let hi = if anchor <= head { head } else { anchor }
+    if lo < hi {
+        let after = buf.edit(lo, hi, "", head, false)
+        return EditResult { anchor: after, head: after }
+    }
+    let target = buf.word_right(lo)
+    let clamped = if target > max_bound { max_bound } else { target }
+    if clamped > lo {
+        let after = buf.edit(lo, clamped, "", head, false)
+        EditResult { anchor: after, head: after }
+    } else {
+        EditResult { anchor: lo, head: lo }
+    }
+}
+
+/// Enter / Shift+Enter with exact `mdeditor-rs` list, quote, CRLF, BOM, and code-fence continuation.
+pub fn cmd_enter(mut buf: Buffer, anchor: u64, head: u64, shift: bool, in_code_fence: bool) -> EditResult {
+    let nl = buf.line_ending()
+    if !(buf.vline is .None) {
+        if buf.materialize_vline("", head) is .Some(pos) {
+            return EditResult { anchor: pos, head: pos }
+        }
+    }
+    let lo = if anchor <= head { anchor } else { head }
+    let hi = if anchor <= head { head } else { anchor }
+    let line_ix = buf.line_at_offset(lo)
+    let lstart = buf.line_start(line_ix)
+    let lend = buf.line_end(line_ix)
+    let line = buf.line_text(line_ix)
+
+    if in_code_fence {
+        if shift {
+            let after = buf.edit(lo, hi, nl, head, false)
+            return EditResult { anchor: after, head: after }
+        }
+        let rel_lo = if lo >= lstart { lo - lstart } else { 0u64 }
+        let lb: [u8] = line
+        let ind: u64 = 0u64
+        while ind < rel_lo && ind < lb.len() && (lb[ind] == ' ' || lb[ind] == '\t') { ind = ind + 1u64 }
+        let ind_str = line[0u64..ind].clone()
+        let after = buf.edit(lo, hi, "${nl}${ind_str}", head, false)
+        return EditResult { anchor: after, head: after }
+    }
+
+    let (qlen, qdepth) = quote_prefix(line)
+    let bom = bom_len(line)
+    let qstr = if qlen > bom { line[bom..qlen].clone() } else { "" }
+    let after_q = line[qlen..line.len()].clone()
+
+    if lo < lstart + qlen {
+        let after = buf.edit(lo, hi, nl, head, false)
+        return EditResult { anchor: after, head: after }
+    }
+
+    if shift {
+        if parse_list_marker(after_q) is .Some(lm) {
+            let pad = std.bytes.Bytes.with_capacity(lm.1)
+            for _ in 0u64..lm.1 { pad.push_byte(' ') }
+            let pad_s = std.bytes.Bytes.into_str(move pad) ?? ""
+            let after = buf.edit(lo, hi, "${nl}${qstr}${pad_s}", head, false)
+            return EditResult { anchor: after, head: after }
+        }
+        let ins = if qdepth > 0u64 { "${nl}${qstr}" } else { nl }
+        let after = buf.edit(lo, hi, ins, head, false)
+        return EditResult { anchor: after, head: after }
+    }
+
+    if parse_list_marker(after_q) is .Some(lm) {
+        let marker_end = lm.1
+        let next_marker = lm.2
+        let is_empty = lm.3
+        if lo < lstart + qlen + marker_end {
+            let after = buf.edit(lo, hi, nl, head, false)
+            return EditResult { anchor: after, head: after }
+        }
+        if is_empty && lo == hi {
+            let after_content = line_ix > 0u64 && !buf.line_text(line_ix - 1u64).trim().is_empty()
+            let rep = if after_content { "${nl}${qstr}" } else { "" }
+            let after = buf.edit(lstart + qlen, lend, rep, head, false)
+            return EditResult { anchor: after, head: after }
+        }
+        let after = buf.edit(lo, hi, "${nl}${qstr}${next_marker}", head, false)
+        return EditResult { anchor: after, head: after }
+    }
+
+    if qdepth > 0u64 {
+        if after_q.trim().is_empty() && lo == hi {
+            let popped = pop_one_quote_level(qstr)
+            let parent = if popped.is_empty() { "" } else { "${popped} " }
+            let rep = "${parent}${nl}${parent}"
+            let after = buf.edit(lstart + bom, lend, rep, head, false)
+            return EditResult { anchor: after, head: after }
+        }
+        let after = buf.edit(lo, hi, "${nl}${qstr}", head, false)
+        return EditResult { anchor: after, head: after }
+    }
+
+    let after = buf.edit(lo, hi, nl, head, false)
+    EditResult { anchor: after, head: after }
+}
+
+/// Tab / Shift+Tab indent or outdent matching `mdeditor-rs`:
+/// - On list items: Tab inserts `\t`, Shift+Tab removes `\t` or up to 4 spaces.
+/// - Outside list items: Tab inserts 4 spaces (`"    "`), Shift+Tab outdents `\t` or up to 4 spaces (no-op in code fence).
+pub fn cmd_indent_ex(mut buf: Buffer, anchor: u64, head: u64, outdent: bool, in_code_fence: bool) -> EditResult {
+    if in_code_fence && outdent {
+        return EditResult { anchor, head }
+    }
+    let lo = if anchor <= head { anchor } else { head }
+    let hi = if anchor <= head { head } else { anchor }
+    let first_line = buf.line_at_offset(lo)
+    let last_line = buf.line_at_offset(hi)
+
+    let first_lt = buf.line_text(first_line)
+    let (fqlen, _) = quote_prefix(first_lt)
+    let is_list = !in_code_fence && parse_list_marker(first_lt[fqlen..first_lt.len()].clone()).is_some()
+
+    if !outdent && !is_list && first_line == last_line {
+        let after = buf.edit(lo, hi, "    ", head, false)
+        return EditResult { anchor: after, head: after }
+    }
+
+    let nl = buf.line_ending()
+    let start = buf.line_start(first_line)
+    let end = buf.line_end(last_line)
+    let out = std.bytes.Bytes.with_capacity(end - start + 32u64)
+    let first_delta: i64 = 0i64
+    let total_delta: i64 = 0i64
+
+    for ln in first_line..=last_line {
+        if ln > first_line { out.push_str(nl) }
+        let lt = buf.line_text(ln)
+        let (ql, _) = quote_prefix(lt)
+        let qpart = lt[0u64..ql].clone()
+        let body = lt[ql..lt.len()].clone()
+        if outdent {
+            let lb: [u8] = body
+            let drop: u64 = 0u64
+            if lb.len() > 0u64 && lb[0u64] == '\t' {
+                drop = 1u64
+            } else {
+                while drop < 4u64 && drop < lb.len() && lb[drop] == ' ' { drop = drop + 1u64 }
+            }
+            out.push_str(qpart)
+            out.push_bytes(lb[drop..lb.len()])
+            if ln == first_line { first_delta = -(drop.to_i64()) }
+            total_delta = total_delta - drop.to_i64()
+        } else {
+            let ins = if is_list { "\t" } else { "    " }
+            out.push_str(qpart)
+            out.push_str(ins)
+            out.push_str(body)
+            let dl = ins.len().to_i64()
+            if ln == first_line { first_delta = dl }
+            total_delta = total_delta + dl
+        }
+    }
+    let rep = std.bytes.Bytes.into_str(move out) ?? ""
+    let _ = buf.edit(start, end, rep, head, false)
+    let new_lo = if lo.to_i64() + first_delta > 0i64 { (lo.to_i64() + first_delta).to_u64() } else { 0u64 }
+    let new_hi = if hi.to_i64() + total_delta > 0i64 { (hi.to_i64() + total_delta).to_u64() } else { 0u64 }
+    EditResult { anchor: buf.clamp_boundary(new_lo), head: buf.clamp_boundary(new_hi) }
+}
+
+pub fn cmd_indent(mut buf: Buffer, anchor: u64, head: u64, outdent: bool) -> EditResult {
+    cmd_indent_ex(mut buf, anchor, head, outdent, false)
+}
+
+/// Strictly toggle a Markdown task list checkbox (`- [ ]` <-> `- [x]`) at `src_offset` (respects BOM & quote prefixes).
+pub fn cmd_toggle_checkbox(mut buf: Buffer, src_offset: u64) -> bool {
+    let line = buf.line_at_offset(src_offset)
+    let lstart = buf.line_start(line)
+    let lt = buf.line_text(line)
+    let (qlen, _) = quote_prefix(lt)
+    let lb: [u8] = lt
+    let n = lb.len()
+    let i = qlen
+    while i < n && (lb[i] == ' ' || lb[i] == '\t') { i = i + 1u64 }
+    if i >= n { return false }
+    if lb[i] == '-' || lb[i] == '*' || lb[i] == '+' {
+        i = i + 1u64
+    } else if lb[i] >= '0' && lb[i] <= '9' {
+        while i < n && lb[i] >= '0' && lb[i] <= '9' { i = i + 1u64 }
+        if i >= n || (lb[i] != '.' && lb[i] != ')') { return false }
+        i = i + 1u64
+    } else {
+        return false
+    }
+    if i >= n || (lb[i] != ' ' && lb[i] != '\t') { return false }
+    while i < n && (lb[i] == ' ' || lb[i] == '\t') { i = i + 1u64 }
+    if i + 2u64 < n && lb[i] == '[' && lb[i + 2u64] == ']' {
+        if lb[i + 1u64] == ' ' {
+            let _ = buf.edit(lstart + i + 1u64, lstart + i + 2u64, "x", lstart + i + 1u64, false)
+            return true
+        } else if lb[i + 1u64] == 'x' || lb[i + 1u64] == 'X' {
+            let _ = buf.edit(lstart + i + 1u64, lstart + i + 2u64, " ", lstart + i + 1u64, false)
+            return true
+        }
+    }
+    false
+}

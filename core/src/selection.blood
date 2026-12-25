@@ -1,0 +1,270 @@
+namespace mdcore
+
+/// Reading-order path identifying a selectable text element in a `Document`.
+@derive(Eq, Hash, Show)
+pub struct SelKey {
+    pub path: Vec<u64>
+}
+
+pub fn SelKey.compare(a: SelKey, b: SelKey) -> std.Ordering {
+    let min_n = if a.path.len() < b.path.len() { a.path.len() } else { b.path.len() }
+    for i in 0u64..min_n {
+        if a.path[i] < b.path[i] { return .Less }
+        if a.path[i] > b.path[i] { return .Greater }
+    }
+    if a.path.len() < b.path.len() { .Less }
+    else if a.path.len() > b.path.len() { .Greater }
+    else { .Equal }
+}
+
+@derive(Eq, Hash, Show)
+pub struct SelPos {
+    pub key: SelKey
+    pub offset: u64
+}
+
+pub fn SelPos.compare(a: SelPos, b: SelPos) -> std.Ordering {
+    match SelKey.compare(a.key, b.key) {
+        .Equal => {
+            if a.offset < b.offset { .Less }
+            else if a.offset > b.offset { .Greater }
+            else { .Equal }
+        }
+        ord => ord,
+    }
+}
+
+@derive(Eq, Show)
+pub struct DocSelection {
+    pub anchor: SelPos
+    pub head: SelPos
+}
+
+pub fn DocSelection.is_empty(s: DocSelection) -> bool {
+    SelPos.compare(s.anchor, s.head) is .Equal
+}
+
+pub fn DocSelection.ordered(s: DocSelection) -> (SelPos, SelPos) {
+    match SelPos.compare(s.anchor, s.head) {
+        .Greater => (s.head.clone(), s.anchor.clone()),
+        _ => (s.anchor.clone(), s.head.clone()),
+    }
+}
+
+/// Returns the selected byte range `(start, end)` within a text element identified by `key` and `text_len`.
+pub fn DocSelection.range_for(s: DocSelection, key: SelKey, text_len: u64) -> Option<ByteRange> {
+    if s.is_empty() { return .None }
+    let (lo, hi) = s.ordered()
+    let c_lo = SelKey.compare(key, lo.key)
+    let c_hi = SelKey.compare(key, hi.key)
+    if c_lo is .Less || c_hi is .Greater { return .None }
+    let start = if c_lo is .Equal {
+        if lo.offset < text_len { lo.offset } else { text_len }
+    } else {
+        0u64
+    }
+    let end = if c_hi is .Equal {
+        if hi.offset < text_len { hi.offset } else { text_len }
+    } else {
+        text_len
+    }
+    if start < end { .Some(ByteRange { start, end }) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PieceSep {
+    Tab
+    Line
+    BlankLine
+}
+
+pub struct TextPiece {
+    pub key: SelKey
+    pub text: str
+    pub sep_before: PieceSep
+}
+
+priv fn collect_block_pieces(blk: Block, move prefix: Vec<u64>, sep: PieceSep, mut out: Vec<TextPiece>) {
+    match blk {
+        .Heading { text, .. } => {
+            out.push(TextPiece { key: SelKey { path: prefix }, text: text.text.clone(), sep_before: sep })
+        }
+        .Paragraph { text } => {
+            out.push(TextPiece { key: SelKey { path: prefix }, text: text.text.clone(), sep_before: sep })
+        }
+        .Code { code, .. } => {
+            out.push(TextPiece { key: SelKey { path: prefix }, text: code.clone(), sep_before: sep })
+        }
+        .Table { header, rows, .. } => {
+            for ci in 0u64..header.len() {
+                let p = prefix.clone()
+                p.push(0u64)
+                p.push(ci)
+                let s: PieceSep = if ci == 0u64 { sep } else { .Tab }
+                out.push(TextPiece { key: SelKey { path: move p }, text: header[ci].text.clone(), sep_before: s })
+            }
+            for ri in 0u64..rows.len() {
+                for ci in 0u64..rows[ri].len() {
+                    let p = prefix.clone()
+                    p.push(ri + 1u64)
+                    p.push(ci)
+                    let s: PieceSep = if ci == 0u64 { .Line } else { .Tab }
+                    out.push(TextPiece { key: SelKey { path: move p }, text: rows[ri][ci].text.clone(), sep_before: s })
+                }
+            }
+        }
+        .List { items, .. } => {
+            for li in 0u64..items.len() {
+                for bi in 0u64..items[li].blocks.len() {
+                    let p = prefix.clone()
+                    p.push(li)
+                    p.push(bi)
+                    let s: PieceSep = if li == 0u64 && bi == 0u64 {
+                        sep
+                    } else if bi == 0u64 {
+                        .Line
+                    } else {
+                        .BlankLine
+                    }
+                    collect_block_pieces(items[li].blocks[bi], move p, s, mut out)
+                }
+            }
+        }
+        .Quote { blocks, .. } => {
+            for qi in 0u64..blocks.len() {
+                let p = prefix.clone()
+                p.push(qi)
+                let s: PieceSep = if qi == 0u64 { sep } else { .BlankLine }
+                collect_block_pieces(blocks[qi], move p, s, mut out)
+            }
+        }
+        .Footnote { blocks, .. } => {
+            for fi in 0u64..blocks.len() {
+                let p = prefix.clone()
+                p.push(fi)
+                let s: PieceSep = if fi == 0u64 { sep } else { .BlankLine }
+                collect_block_pieces(blocks[fi], move p, s, mut out)
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Build an exact `DocSelection` covering the entire document (from first piece 0 to last piece len).
+pub fn select_all_doc(doc: Document) -> Option<DocSelection> {
+    let pieces: Vec<TextPiece> = Vec.new<TextPiece>()
+    for bi in 0u64..doc.blocks.len() {
+        let p: Vec<u64> = Vec.new<u64>()
+        p.push(bi)
+        collect_block_pieces(doc.blocks[bi], move p, .BlankLine, mut pieces)
+    }
+    if pieces.is_empty() { return .None }
+    let last = pieces.len() - 1u64
+    .Some(DocSelection {
+        anchor: SelPos { key: pieces[0u64].key.clone(), offset: 0u64 },
+        head: SelPos { key: pieces[last].key.clone(), offset: pieces[last].text.len() },
+    })
+}
+
+/// Extract plain text for a document selection, joining pieces with container-appropriate separators
+/// and preserving empty table cells (`a\t\tc`) just like `mdeditor-rs`.
+pub fn copy_doc_selection(doc: Document, sel: DocSelection) -> str {
+    if sel.is_empty() { return "" }
+    let (lo, hi) = sel.ordered()
+    let pieces: Vec<TextPiece> = Vec.new<TextPiece>()
+    for bi in 0u64..doc.blocks.len() {
+        let p: Vec<u64> = Vec.new<u64>()
+        p.push(bi)
+        collect_block_pieces(doc.blocks[bi], move p, .BlankLine, mut pieces)
+    }
+    let out = std.bytes.Bytes.new()
+    let wrote = false
+    for piece in pieces {
+        let c_lo = SelKey.compare(piece.key, lo.key)
+        let c_hi = SelKey.compare(piece.key, hi.key)
+        if c_lo is .Less || c_hi is .Greater { continue }
+        let start = if c_lo is .Equal {
+            if lo.offset < piece.text.len() { lo.offset } else { piece.text.len() }
+        } else { 0u64 }
+        let end = if c_hi is .Equal {
+            if hi.offset < piece.text.len() { hi.offset } else { piece.text.len() }
+        } else { piece.text.len() }
+        let strict_mid = (c_lo is .Greater) && (c_hi is .Less)
+        if start < end || (strict_mid && piece.sep_before is .Tab) {
+            if wrote {
+                match piece.sep_before {
+                    .Tab => out.push_byte('\t'),
+                    .Line => out.push_byte('\n'),
+                    .BlankLine => out.push_str("\n\n"),
+                }
+            }
+            if start < end {
+                let pb: [u8] = piece.text
+                out.push_bytes(pb[start..end])
+            }
+            wrote = true
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn is_sel_word_cp(cp: u32) -> bool {
+    if cp == 95u32 { return true }
+    if cp >= 48u32 && cp <= 57u32 { return true }
+    if cp >= 65u32 && cp <= 90u32 { return true }
+    if cp >= 97u32 && cp <= 122u32 { return true }
+    if cp >= 0xC0u32 && cp <= 0x024Fu32 && cp != 0xD7u32 && cp != 0xF7u32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x1FFFu32 { return true }
+    if cp >= 0x3040u32 && cp <= 0x9FFFu32 { return true }
+    false
+}
+
+/// Word range around byte offset `at` (for double-click selection, matching `mdeditor-rs`).
+pub fn word_range_at(text: str, at: u64) -> ByteRange {
+    let n = text.len()
+    if n == 0u64 { return ByteRange { start: 0u64, end: 0u64 } }
+    let pos = text.floor_char_boundary(if at >= n { std.text.char_start_before(text, n) } else { at })
+    let dec = std.text.decode_char(text, pos)
+    let cp = dec.c + 0u32
+    if !is_sel_word_cp(cp) {
+        // If directly after a word (clicked right edge of word), select that word
+        if pos > 0u64 && at < n {
+            let prev = std.text.char_start_before(text, pos)
+            let pcp = std.text.decode_char(text, prev).c + 0u32
+            if is_sel_word_cp(pcp) && (cp == 32u32 || cp == 9u32 || cp == 10u32) {
+                let s = prev
+                while s > 0u64 {
+                    let q = std.text.char_start_before(text, s)
+                    if !is_sel_word_cp(std.text.decode_char(text, q).c + 0u32) { break }
+                    s = q
+                }
+                return ByteRange { start: s, end: pos }
+            }
+        }
+        return ByteRange { start: pos, end: pos + dec.len }
+    }
+    let s = pos
+    while s > 0u64 {
+        let q = std.text.char_start_before(text, s)
+        if !is_sel_word_cp(std.text.decode_char(text, q).c + 0u32) { break }
+        s = q
+    }
+    let e = pos + dec.len
+    while e < n {
+        let nd = std.text.decode_char(text, e)
+        if !is_sel_word_cp(nd.c + 0u32) { break }
+        e = e + nd.len
+    }
+    ByteRange { start: s, end: e }
+}
+
+/// Line range around byte offset `at` (for triple-click selection).
+pub fn line_range_at(text: str, at: u64) -> ByteRange {
+    let b: [u8] = text
+    let n = b.len()
+    let pos = if at > n { n } else { at }
+    let s = pos
+    while s > 0u64 && b[s - 1u64] != '\n' { s = s - 1u64 }
+    let e = std.bytes.find_byte(b, pos, n, '\n')
+    ByteRange { start: s, end: e }
+}

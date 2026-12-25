@@ -1,0 +1,102 @@
+namespace mdcore
+
+pub const HELP_TEXT: str = "mdeditor — fast Markdown editor (Blood)\n\nUSAGE: mdeditor [-n] [FILE...]\n\n  -n, --new      Start a separate instance instead of reusing the running one\n  -V, --version  Show version\n  -h, --help     Show this help\n\nKEYS: Ctrl+N new · Ctrl+E source/preview · Ctrl+S save · Ctrl+Shift+S save as\n      Ctrl+O open · Ctrl+W close tab · Ctrl+Tab / Ctrl+Shift+Tab switch tabs\n      Ctrl+1 through Ctrl+9 select tabs 1-9 · Ctrl+0 selects tab 10\n      Ctrl++ / Ctrl+= zoom in · Ctrl+- zoom out\n      Ctrl+R / F5 reload · Ctrl+Q quit · Up/Down/PgUp/PgDn/Home/End scroll\n      Ctrl+C copy selection · Ctrl+A select all · Esc clear selection\n      Ctrl+, settings\n"
+
+pub const MAX_IPC_MESSAGE: u64 = 16777216u64
+pub const MAX_IPC_PATHS: u64 = 65536u64
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help
+    Version
+    Run { standalone: bool, paths: Vec<str> }
+}
+
+pub fn parse_args(args: [str]) -> CliCommand {
+    let standalone = false
+    let paths: Vec<str> = Vec.new<str>()
+    for a in args {
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "-V" || a == "--version" {
+            return .Version
+        } else if a == "-n" || a == "--new" {
+            standalone = true
+        } else {
+            paths.push(a.clone())
+        }
+    }
+    .Run { standalone, paths }
+}
+
+pub fn runtime_dir(var: Option<str>) -> Option<str> {
+    if var is .Some(d) {
+        if d.len() > 0u64 && d.starts_with("/") {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+pub fn fallback_dir(tmp: str, uid: u64) -> str {
+    let base = if tmp.ends_with("/") && tmp.len() > 1u64 {
+        tmp[0u64..tmp.len() - 1u64].clone()
+    } else {
+        tmp.clone()
+    }
+    "${base}/mdeditor-blood-${uid}"
+}
+
+priv fn valid_ipc_path(b: [u8]) -> bool {
+    if b.len() == 0u64 { return false }
+    std.bytes.find_byte(b, 0u64, b.len(), 0u8) == b.len()
+}
+
+pub fn encode_paths(paths: [str]) -> Option<Vec<u8>> {
+    if paths.len() > MAX_IPC_PATHS { return .None }
+    let body: u64 = 0u64
+    for p in paths {
+        let pb: [u8] = p
+        if !valid_ipc_path(pb) { return .None }
+        body = body + 4u64 + pb.len()
+        if body > MAX_IPC_MESSAGE { return .None }
+    }
+    let out = std.bytes.Bytes.with_capacity(4u64 + body)
+    out.push_u32_le(body.to_u32())
+    for p in paths {
+        let pb: [u8] = p
+        out.push_u32_le(pb.len().to_u32())
+        out.push_bytes(pb)
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn body_len(header: [u8]) -> Option<u64> {
+    if header.len() < 4u64 { return .None }
+    let len: u64 = header[0u64].to_u64()
+        | (header[1u64].to_u64() << 8u64)
+        | (header[2u64].to_u64() << 16u64)
+        | (header[3u64].to_u64() << 24u64)
+    if len <= MAX_IPC_MESSAGE { .Some(len) } else { .None }
+}
+
+pub fn decode_paths(body: [u8]) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    let n = body.len()
+    while i < n {
+        if i + 4u64 > n || out.len() >= MAX_IPC_PATHS { return .None }
+        let len: u64 = body[i].to_u64()
+            | (body[i + 1u64].to_u64() << 8u64)
+            | (body[i + 2u64].to_u64() << 16u64)
+            | (body[i + 3u64].to_u64() << 24u64)
+        i = i + 4u64
+        if i + len > n { return .None }
+        let slice = body[i..i + len]
+        if !valid_ipc_path(slice) { return .None }
+        let s = std.text.from_utf8_lossy(slice)
+        out.push(move s)
+        i = i + len
+    }
+    .Some(out)
+}

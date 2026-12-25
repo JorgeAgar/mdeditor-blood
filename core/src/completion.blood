@@ -1,0 +1,172 @@
+namespace mdcore
+
+@derive(Eq, Show)
+pub struct CompletionTrigger {
+    /// Byte offset inside the line where the path begins (right after `![alt](`).
+    pub path_start: u64
+    /// Byte offset inside the line where the current path component ends (up to `)` or whitespace).
+    pub replace_end: u64
+    /// Directory relative to the document (e.g. `""` or `"assets/"`).
+    pub dir_rel: str
+    /// Filename prefix typed after the last `/` (percent-decoded for filtering).
+    pub filter: str
+}
+
+@derive(Eq, Show)
+pub struct CompletionItem {
+    pub name: str
+    pub is_dir: bool
+}
+
+/// Return true if `text` ends inside an unclosed fenced code block (``` or ~~~).
+pub fn ends_in_code_block(text: str) -> bool {
+    let b: [u8] = text
+    let n = b.len()
+    let i: u64 = 0u64
+    let in_fence = false
+    let fch: u8 = 0u8
+    let flen: u64 = 0u64
+    while i < n {
+        let le = std.bytes.find_byte(b, i, n, '\n')
+        let lno = if le > i && b[le - 1u64] == '\r' { le - 1u64 } else { le }
+        let p = i
+        let sp: u64 = 0u64
+        while p < lno && b[p] == ' ' && sp < 4u64 { p = p + 1u64; sp = sp + 1u64 }
+        if sp < 4u64 && p + 2u64 < lno && (b[p] == '`' || b[p] == '~') {
+            let ch = b[p]
+            let cnt: u64 = 0u64
+            while p + cnt < lno && b[p + cnt] == ch { cnt = cnt + 1u64 }
+            if cnt >= 3u64 {
+                if !in_fence {
+                    in_fence = true
+                    fch = ch
+                    flen = cnt
+                } else if ch == fch && cnt >= flen {
+                    let tail = text[p + cnt..lno].trim()
+                    if tail.is_empty() { in_fence = false }
+                }
+            }
+        }
+        i = if le < n { le + 1u64 } else { n }
+    }
+    in_fence
+}
+
+/// Detect whether the caret on `line` at `col` is inside an image link `![alt](path...`.
+/// Matches `mdeditor-rs`: rejects escaped `\![`, `]` inside alt, leading `/`, or `)(:"\` in path.
+pub fn detect_image_completion(line: str, col: u64) -> Option<CompletionTrigger> {
+    let b: [u8] = line
+    let n = if col <= b.len() { col } else { b.len() }
+    if n < 4u64 { return .None }
+    // Scan backwards from `n` for `](` without hitting forbidden path delimiters
+    let i = n
+    let paren: Option<u64> = .None
+    while i > 0u64 {
+        i = i - 1u64
+        let c = b[i]
+        if c == ')' || c == '\n' || c == '"' || c == ':' || c == '\\' { return .None }
+        if c == '(' {
+            if i > 0u64 && b[i - 1u64] == ']' {
+                paren = .Some(i)
+                break
+            } else {
+                return .None
+            }
+        }
+    }
+    let .Some(p_idx) = paren else { return .None }
+    // Verify matching unescaped `![` before `]` (and no `]` inside alt)
+    let j = p_idx - 1u64
+    let found_bang = false
+    while j > 0u64 {
+        j = j - 1u64
+        if b[j] == ']' { return .None }
+        if b[j] == '[' {
+            if j > 0u64 && b[j - 1u64] == '!' {
+                // Reject escaped `\![`
+                let bs: u64 = 0u64
+                let k = j - 1u64
+                while k > 0u64 && b[k - 1u64] == '\\' { bs = bs + 1u64; k = k - 1u64 }
+                if (bs & 1u64) == 0u64 { found_bang = true }
+            }
+            break
+        }
+    }
+    if !found_bang { return .None }
+
+    let path_start = p_idx + 1u64
+    // Reject absolute paths starting with `/`
+    if path_start < n && b[path_start] == '/' { return .None }
+
+    // Find replace_end: extend forward past caret until `)`, whitespace, or `"`
+    let replace_end = n
+    while replace_end < b.len() {
+        let c = b[replace_end]
+        if c == ')' || c == ' ' || c == '\t' || c == '"' || c == '\r' || c == '\n' { break }
+        replace_end = replace_end + 1u64
+    }
+
+    let typed = line[path_start..n].clone()
+    let tb: [u8] = typed
+    let last_slash: Option<u64> = .None
+    for k in 0u64..tb.len() {
+        if tb[k] == '/' { last_slash = .Some(k) }
+    }
+    if last_slash is .Some(sl) {
+        let dir_rel = percent_decode(typed[0u64..sl + 1u64].clone())
+        let filter = percent_decode(typed[sl + 1u64..typed.len()].clone())
+        .Some(CompletionTrigger { path_start, replace_end, dir_rel, filter })
+    } else {
+        .Some(CompletionTrigger { path_start, replace_end, dir_rel: "", filter: percent_decode(typed) })
+    }
+}
+
+pub fn is_image_filename(name: str) -> bool {
+    let low = ascii_lower_str(name)
+    low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")
+        || low.ends_with(".gif") || low.ends_with(".webp") || low.ends_with(".svg")
+        || low.ends_with(".bmp") || low.ends_with(".qoi") || low.ends_with(".ppm")
+        || low.ends_with(".ico") || low.ends_with(".avif")
+}
+
+/// Filter and sort directory entries (case-insensitive prefix match, folders first, case-insensitive alpha).
+pub fn filter_completions(entries: [CompletionItem], filter: str) -> Vec<CompletionItem> {
+    let low_f = ascii_lower_str(filter)
+    let dirs: Vec<CompletionItem> = Vec.new<CompletionItem>()
+    let files: Vec<CompletionItem> = Vec.new<CompletionItem>()
+    for e in entries {
+        if e.name.starts_with(".") && !low_f.starts_with(".") { continue }
+        if !e.is_dir && !is_image_filename(e.name) { continue }
+        let low_n = ascii_lower_str(e.name)
+        if !low_f.is_empty() && !low_n.starts_with(low_f) { continue }
+        if e.is_dir {
+            dirs.push(CompletionItem { name: e.name.clone(), is_dir: true })
+        } else {
+            files.push(CompletionItem { name: e.name.clone(), is_dir: false })
+        }
+    }
+    dirs.sort_by() { a, b => ascii_lower_str(a.name).cmp(ascii_lower_str(b.name)) }
+    files.sort_by() { a, b => ascii_lower_str(a.name).cmp(ascii_lower_str(b.name)) }
+    for f in move files { dirs.push(move f) }
+    dirs
+}
+
+/// Percent-encode all non-unreserved bytes except `-_./~` for Markdown image destinations.
+pub fn encode_image_path(path: str) -> str {
+    let b: [u8] = path
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    let hex: [u8] = "0123456789ABCDEF"
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '/' || c == '~'
+        if ok {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 0x0fu8).to_u64()])
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? path.clone()
+}

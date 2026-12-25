@@ -1,0 +1,266 @@
+namespace mdcore
+
+/// A typical three-line mouse notch travels four 24 px source rows (exact `mdeditor-rs/src/scroll.rs` parity).
+pub const WHEEL_PX_PER_LINE: f64 = 32.0
+pub const HORIZONTAL_PX_PER_LINE: f64 = 20.0
+pub const WHEEL_GLIDE_MS: f64 = 90.0
+pub const PAGE_GLIDE_MS: f64 = 150.0
+/// Time constant of a fling's exponential slowdown, in seconds (350 ms).
+pub const FLING_TAU_SECS: f64 = 0.35
+/// Slowest release (px/s) that starts a fling.
+pub const FLING_MIN_START_PX_S: f64 = 150.0
+/// A fling stops below this speed (px/s).
+pub const FLING_STOP_PX_S: f64 = 15.0
+/// Fastest fling (px/s).
+pub const FLING_MAX_PX_S: f64 = 15000.0
+/// Touchpad samples older than this (ms) before release don't count toward fling speed.
+pub const VELOCITY_WINDOW_MS: f64 = 100.0
+pub const MIN_THUMB_PX: f64 = 24.0
+
+@derive(Copy, Eq, Show)
+pub enum MotionKind {
+    Idle
+    Glide
+    Fling
+}
+
+@derive(Copy, Show)
+pub struct TouchSample {
+    pub t_ms: f64
+    pub dy: f64
+}
+
+/// Exact 1:1 port of `mdeditor-rs/src/scroll.rs::Motion`:
+/// smooth wheel glides (90ms cubic ease-out, 25% immediate), page glides (150ms),
+/// 100ms sliding-window touchpad velocity tracking, and exponential touchpad flings.
+pub struct ScrollMotion {
+    pub kind: MotionKind
+    pub start_ms: f64
+    pub duration_ms: f64
+    pub distance: f64
+    pub done: f64
+    pub velocity_px_s: f64
+    pub carry: f64
+    pub samples: Vec<TouchSample>
+}
+
+pub fn ScrollMotion.idle() -> ScrollMotion {
+    ScrollMotion {
+        kind: .Idle,
+        start_ms: 0.0,
+        duration_ms: 0.0,
+        distance: 0.0,
+        done: 0.0,
+        velocity_px_s: 0.0,
+        carry: 0.0,
+        samples: Vec.new<TouchSample>(),
+    }
+}
+
+pub fn ScrollMotion.stop(mut m: ScrollMotion) {
+    m.kind = .Idle
+    m.distance = 0.0
+    m.done = 0.0
+    m.velocity_px_s = 0.0
+    m.carry = 0.0
+    m.samples.clear()
+}
+
+pub fn ScrollMotion.is_active(m: ScrollMotion) -> bool {
+    !(m.kind is .Idle) || m.carry != 0.0
+}
+
+pub fn ScrollMotion.is_fling(m: ScrollMotion) -> bool {
+    m.kind is .Fling
+}
+
+/// Prevent overscroll glide from absorbing subsequent reverse wheel steps (`Motion::limit` parity).
+pub fn ScrollMotion.limit(mut m: ScrollMotion, scroll_y: f64, max_scroll: f64) {
+    if m.kind is .Fling { return }
+    let left = if m.kind is .Glide { m.distance - m.done } else { 0.0 }
+    let rest = left + m.carry
+    let min_room = if scroll_y > 0.0 { -scroll_y } else { 0.0 }
+    let max_room = if max_scroll > scroll_y { max_scroll - scroll_y } else { 0.0 }
+    let target = if rest < min_room { min_room } else if rest > max_room { max_room } else { rest }
+    if target == rest { return }
+
+    let lo = if target < 0.0 { target } else { 0.0 }
+    let hi = if target > 0.0 { target } else { 0.0 }
+    let keep = if left < lo { lo } else if left > hi { hi } else { left }
+    m.carry = target - keep
+    if m.kind is .Glide {
+        if keep == 0.0 || left == 0.0 {
+            m.kind = .Idle
+            m.distance = 0.0
+            m.done = 0.0
+        } else {
+            let k = keep / left
+            m.distance = m.distance * k
+            m.done = m.done * k
+        }
+    }
+}
+
+priv fn ScrollMotion.glide(mut m: ScrollMotion, dy: f64, now_ms: f64, duration_ms: f64, immediate: f64) {
+    let left = match m.kind {
+        .Glide => (m.distance - m.done) + m.carry,
+        .Idle => m.carry,
+        .Fling => 0.0,
+    }
+    let total = left + dy
+    m.carry = total * immediate
+    m.samples.clear()
+    m.kind = .Glide
+    m.start_ms = now_ms
+    m.duration_ms = duration_ms
+    m.distance = total - m.carry
+    m.done = 0.0
+    m.velocity_px_s = 0.0
+}
+
+/// Queue a mouse wheel step of `dy` pixels (90ms cubic ease-out, 25% immediate).
+pub fn ScrollMotion.wheel(mut m: ScrollMotion, delta_px: f64, now_ms: f64) {
+    m.glide(delta_px, now_ms, WHEEL_GLIDE_MS, 0.25)
+}
+
+/// Queue a scrollbar track-click page glide (150ms cubic ease-out).
+pub fn ScrollMotion.page(mut m: ScrollMotion, delta_px: f64, now_ms: f64) {
+    m.glide(delta_px, now_ms, PAGE_GLIDE_MS, 0.0)
+}
+
+/// Track a direct 1:1 touchpad pixel scroll event into a 100ms sliding velocity window.
+pub fn ScrollMotion.touchpad(mut m: ScrollMotion, delta_px: f64, now_ms: f64) {
+    m.kind = .Idle
+    m.carry = 0.0
+    m.distance = 0.0
+    m.done = 0.0
+    m.velocity_px_s = 0.0
+
+    // Drop samples older than VELOCITY_WINDOW_MS (100ms)
+    let keep_from: u64 = 0u64
+    while keep_from < m.samples.len() && (now_ms - m.samples[keep_from].t_ms) > VELOCITY_WINDOW_MS {
+        keep_from = keep_from + 1u64
+    }
+    if keep_from > 0u64 {
+        let trimmed: Vec<TouchSample> = Vec.with_capacity<TouchSample>(m.samples.len() - keep_from + 1u64)
+        for i in keep_from..m.samples.len() {
+            trimmed.push(m.samples[i])
+        }
+        m.samples = move trimmed
+    }
+    m.samples.push(TouchSample { t_ms: now_ms, dy: delta_px })
+}
+
+/// Compute release velocity (px/s) over samples within 100ms of `now_ms` (`Motion::release_velocity` parity).
+pub fn ScrollMotion.release_velocity(m: ScrollMotion, now_ms: f64) -> f64 {
+    let first_found = false
+    let first_t: f64 = 0.0
+    let last_t: f64 = 0.0
+    let dist: f64 = 0.0
+    for s in m.samples {
+        if now_ms - s.t_ms <= VELOCITY_WINDOW_MS {
+            if !first_found {
+                first_found = true
+                first_t = s.t_ms
+                last_t = s.t_ms
+            } else {
+                last_t = s.t_ms
+                dist = dist + s.dy
+            }
+        }
+    }
+    if !first_found { return 0.0 }
+    let secs = (last_t - first_t) / 1000.0
+    if secs < 0.001 { 0.0 } else { dist / secs }
+}
+
+/// Fingers left the touchpad (`axis_stop`): fling on at release speed (`Motion::touch_end` parity).
+pub fn ScrollMotion.end_touchpad(mut m: ScrollMotion, now_ms: f64) {
+    let vel = m.release_velocity(now_ms)
+    m.samples.clear()
+    let abs_v = if vel < 0.0 { -vel } else { vel }
+    if abs_v >= FLING_MIN_START_PX_S {
+        let clamped = if vel > FLING_MAX_PX_S { FLING_MAX_PX_S }
+            else if vel < -FLING_MAX_PX_S { -FLING_MAX_PX_S }
+            else { vel }
+        m.kind = .Fling
+        m.velocity_px_s = clamped
+        m.start_ms = now_ms
+        m.done = 0.0
+        m.carry = 0.0
+    }
+}
+
+/// Advance motion to `now_ms`, returning pixel delta to scroll on this frame (`Motion::tick_within` parity).
+pub fn ScrollMotion.advance(mut m: ScrollMotion, now_ms: f64) -> f64 {
+    let step = m.carry
+    m.carry = 0.0
+    match m.kind {
+        .Idle => step,
+        .Glide => {
+            let dt = if now_ms > m.start_ms { now_ms - m.start_ms } else { 0.0 }
+            let t = if m.duration_ms <= 0.0 || dt >= m.duration_ms { 1.0 } else { dt / m.duration_ms }
+            let inv = 1.0 - t
+            let target = m.distance * (1.0 - inv * inv * inv)
+            step = step + (target - m.done)
+            m.done = target
+            if t >= 1.0 {
+                m.kind = .Idle
+                m.distance = 0.0
+                m.done = 0.0
+            }
+            step
+        }
+        .Fling => {
+            let dt_s = if now_ms > m.start_ms { (now_ms - m.start_ms) / 1000.0 } else { 0.0 }
+            let decay = std.f64.exp(-dt_s / FLING_TAU_SECS)
+            let target = m.velocity_px_s * FLING_TAU_SECS * (1.0 - decay)
+            step = step + (target - m.done)
+            m.done = target
+            let cur_v = m.velocity_px_s * decay
+            let abs_v = if cur_v < 0.0 { -cur_v } else { cur_v }
+            if abs_v < FLING_STOP_PX_S {
+                m.kind = .Idle
+                m.velocity_px_s = 0.0
+                m.done = 0.0
+            }
+            step
+        }
+    }
+}
+
+@derive(Copy, Show)
+pub struct ThumbGeom {
+    pub visible: bool
+    pub top: f64
+    pub height: f64
+}
+
+/// Compute overlay scrollbar thumb position and height (matching `mdeditor-rs`).
+pub fn scrollbar_thumb(scroll_y: f64, viewport_h: f64, content_h: f64, track_h: f64) -> ThumbGeom {
+    if content_h <= viewport_h + 0.5 || track_h <= 0.0 {
+        return ThumbGeom { visible: false, top: 0.0, height: 0.0 }
+    }
+    let ratio = viewport_h / content_h
+    let raw_h = track_h * ratio
+    let thumb_h = if raw_h < MIN_THUMB_PX {
+        if track_h < MIN_THUMB_PX { track_h } else { MIN_THUMB_PX }
+    } else if raw_h > track_h {
+        track_h
+    } else {
+        raw_h
+    }
+    let max_scroll = content_h - viewport_h
+    let clamped = if scroll_y < 0.0 { 0.0 } else if scroll_y > max_scroll { max_scroll } else { scroll_y }
+    let frac = if max_scroll > 0.0 { clamped / max_scroll } else { 0.0 }
+    let max_top = track_h - thumb_h
+    ThumbGeom { visible: true, top: frac * max_top, height: thumb_h }
+}
+
+/// Inverse of `scrollbar_thumb`: map thumb top offset back to `scroll_y`.
+pub fn scroll_for_thumb_top(thumb_top: f64, thumb_h: f64, track_h: f64, viewport_h: f64, content_h: f64) -> f64 {
+    let max_top = track_h - thumb_h
+    if max_top <= 0.0 || content_h <= viewport_h { return 0.0 }
+    let clamped = if thumb_top < 0.0 { 0.0 } else if thumb_top > max_top { max_top } else { thumb_top }
+    (clamped / max_top) * (content_h - viewport_h)
+}

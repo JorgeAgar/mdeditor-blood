@@ -1,0 +1,213 @@
+namespace mdeditor
+
+pub const TOOLBAR_H: f64 = 34.0
+pub const CONTENT_MAX_W: f64 = 816.0
+pub const CONTENT_PAD_X: f64 = 32.0
+pub const CONTENT_PAD_TOP: f64 = 32.0
+pub const SCROLLBAR_W: f64 = 14.0
+
+@derive(Copy, Eq, Show)
+pub enum ViewMode {
+    Preview
+    Source
+}
+
+@derive(Copy, Eq, Show)
+pub enum PendingClose {
+    None
+    CloseTab { tab_id: u64 }
+    CloseWindow
+    Quit
+}
+
+@derive(Eq, Show)
+pub enum HitKind {
+    TabSelect { index: u64 }
+    TabClose { index: u64 }
+    BtnToggleMode
+    BtnSettings
+    NoticeDismiss
+    Link { target: mdcore.Link }
+    Checkbox { src_offset: u64 }
+    CodeCopy { block: u64 }
+    PreviewBlock { row: u64, block: u64, src_start: u64, src_end: u64 }
+    TableCell { block: u64, row: u64, col: u64 }
+    TableAddRow { block: u64 }
+    TableAddCol { block: u64 }
+    TableRowHandle { block: u64, row: u64 }
+    TableColHandle { block: u64, col: u64 }
+    ScrollbarThumb
+    ScrollbarTrack
+    CompletionChoice { index: u64 }
+    ContextAction { action: str }
+    DirtyPromptBtn { choice: u8 }
+    DirtyBackdrop
+    SettingsBtn { action: str }
+    SettingsBackdrop
+}
+
+pub struct HitRect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub kind: HitKind
+    pub cursor: u64
+}
+
+pub fn HitRect.contains(r: HitRect, px: f64, py: f64) -> bool {
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+pub struct TextHit {
+    pub key: mdcore.SelKey
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub text: str
+    pub font_size: f64
+    pub is_mono: bool
+    pub align: u64
+    pub base_offset: u64
+}
+
+pub struct LiveEdit {
+    pub row: u64
+    pub block: u64
+    pub src_start: u64
+    pub src_end: u64
+    pub in_code_fence: bool
+    pub list_prefix_len: u64
+    pub trailing: bool
+    pub table_cell: Option<mdcore.CellCoord>
+    pub grid_sel: Option<mdcore.GridSelection>
+}
+
+pub struct Tab {
+    pub id: u64
+    pub path: Option<str>
+    pub base_dir: str
+    pub title: str
+    pub raw_preview: str
+    pub buf: Option<mdcore.Buffer>
+    pub doc: mdcore.Document
+    pub rows: mdcore.Rows
+    pub row_heights: Vec<f64>
+    pub row_y: Vec<f64>
+    pub content_h: f64
+    pub mode: ViewMode
+    pub scroll_y: f64
+    pub scroll_x: f64
+    pub saved_preview_scroll: f64
+    pub saved_source_scroll: f64
+    pub motion: mdcore.ScrollMotion
+    pub caret: u64
+    pub anchor: u64
+    pub reveal_caret: bool
+    pub live: Option<LiveEdit>
+    pub doc_sel: Option<mdcore.DocSelection>
+    pub vim: mdcore.VimState
+    pub mtime_ns: u64
+    pub file_size: u64
+    pub error_msg: Option<str>
+    pub notice: Option<str>
+    pub copied_code_block: Option<u64>
+    pub copied_code_until_ms: f64
+    pub code_scroll_x: Map<u64, f64>
+}
+
+pub struct ContextMenu {
+    pub x: f64
+    pub y: f64
+    pub table_block: Option<u64>
+    pub table_row: u64
+    pub table_col: u64
+    pub table_rows: u64
+    pub table_cols: u64
+    pub can_copy: bool
+}
+
+pub struct CompletionPopup {
+    pub items: Vec<mdcore.CompletionItem>
+    pub selected: u64
+    pub line_start: u64
+    pub path_start: u64
+    pub replace_end: u64
+    pub dir_rel: str
+    pub x: f64
+    pub y: f64
+}
+
+pub struct SettingsModal {
+    pub open: bool
+    pub draft: mdcore.Preferences
+    pub prev_theme_mode: mdcore.ThemeMode
+    pub font_picker_target: u8 // 0=none, 1=ui, 2=mono
+    pub font_filter: str
+    pub font_scroll_y: f64
+    pub all_fonts: Vec<str>
+    pub recording_keybind: Option<str>
+    pub scroll_y: f64
+    pub error_msg: Option<str>
+}
+
+pub struct Viewer {
+    pub host: u64
+    pub ipc: u64
+    pub next_tab_id: u64
+    pub tabs: mdcore.Tabs<Tab>
+    pub prefs: mdcore.Preferences
+    pub system_dark: bool
+    pub theme: mdcore.Theme
+    pub graphics: GraphicsCache
+    pub hits: Vec<HitRect>
+    pub text_hits: Vec<TextHit>
+    pub yank: str
+    pub last_open_dir: str
+    pub tab_scroll_x: f64
+    pub hover_x: f64
+    pub hover_y: f64
+    pub hover_tab: Option<u64>
+    pub hover_tab_since_ms: f64
+    pub hover_tooltip_shown: bool
+    pub dragging_scrollbar: bool
+    pub drag_thumb_offset: f64
+    pub selecting_text: bool
+    pub selecting_source: bool
+    pub pending_live_block: Option<(u64, u64, u64, u64, f64, f64)>
+    pub dragging_table_grid: Option<(u64, mdcore.CellCoord)>
+    pub dragging_table_row: Option<(u64, u64)>
+    pub dragging_table_col: Option<(u64, u64)>
+    pub table_drop_target: Option<u64>
+    pub context_menu: Option<ContextMenu>
+    pub completion: Option<CompletionPopup>
+    pub settings: SettingsModal
+    pub dirty_prompt_tab: Option<u64>
+    pub dirty_prompt_error: Option<str>
+    pub save_dialog_tab_id: Option<u64>
+    pub pending_close: PendingClose
+    pub last_poll_mtime_ms: f64
+    pub zoom_wheel_accum: f64
+    pub needs_redraw: bool
+    pub should_quit: bool
+    pub trace_startup: u8 // 0=off, 1=print, 2=print+quit
+    pub start_ns: u64
+    pub first_frame_done: bool
+}
+
+pub fn Tab.is_dirty(t: Tab) -> bool {
+    if t.buf is .Some(b) { b.is_dirty() } else { false }
+}
+
+pub fn Tab.source_text(t: Tab) -> str {
+    if t.buf is .Some(b) { b.text.clone() } else { t.raw_preview.clone() }
+}
+
+pub fn resolve_theme(mode: mdcore.ThemeMode, system_dark: bool) -> mdcore.Theme {
+    match mode {
+        .Light => mdcore.Theme.light(),
+        .Dark => mdcore.Theme.dark(),
+        .System => if system_dark { mdcore.Theme.dark() } else { mdcore.Theme.light() },
+    }
+}

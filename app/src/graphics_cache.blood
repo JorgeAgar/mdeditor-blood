@@ -1,0 +1,377 @@
+namespace mdeditor
+
+pub struct CachedImage {
+    pub host_id: u64
+    pub width: u32
+    pub height: u32
+    pub frame_ids: Vec<u64>
+    pub frame_delays: Vec<u32>
+    pub cur_frame: u64
+    pub last_step_ms: f64
+    pub failed: bool
+    pub mtime_ns: u64
+    pub size: u64
+    pub is_remote: bool
+}
+
+pub struct CachedMath {
+    pub key: str
+    pub valid: bool
+    pub width: f32
+    pub height: f32
+    pub depth: f32
+    pub mbox: Option<math.tex.MathBox>
+}
+
+pub struct CachedMermaid {
+    pub key: str
+    pub valid: bool
+    pub width: f64
+    pub height: f64
+    pub render: Option<mdcore.MermaidRender>
+}
+
+pub struct GraphicsCache {
+    pub next_img_id: u64
+    pub images: Map<str, CachedImage>
+    pub maths: Map<str, CachedMath>
+    pub mermaids: Map<str, CachedMermaid>
+    pub remote_inflight: Set<str>
+}
+
+pub fn GraphicsCache.new() -> GraphicsCache {
+    GraphicsCache {
+        next_img_id: 1u64,
+        images: Map.new<str, CachedImage>(),
+        maths: Map.new<str, CachedMath>(),
+        mermaids: Map.new<str, CachedMermaid>(),
+        remote_inflight: Set.new<str>(),
+    }
+}
+
+priv fn strip_query_fragment(url: str) -> str {
+    let b: [u8] = url
+    let q = std.bytes.find_byte(b, 0u64, b.len(), '?')
+    let h = std.bytes.find_byte(b, 0u64, b.len(), '#')
+    let cut = if q < h { q } else { h }
+    if cut < b.len() { url[0u64..cut].clone() } else { url.clone() }
+}
+
+pub fn is_remote_url(url: str) -> bool {
+    let low = url.trim()
+    if low.len() < 7u64 { return false }
+    let p7 = low[0u64..7u64].clone()
+    let is_http = p7 == "http://" || p7 == "HTTP://"
+    let is_https = low.len() >= 8u64 && (low[0u64..8u64] == "https://" || low[0u64..8u64] == "HTTPS://")
+    is_http || is_https
+}
+
+pub fn resolve_local_image_path(url: str, base_dir: str) -> str {
+    let clean = mdcore.percent_decode(strip_query_fragment(url))
+    if clean.starts_with("/") || base_dir.is_empty() {
+        clean
+    } else {
+        std.path.normalize(std.path.join(base_dir, clean))
+    }
+}
+
+priv fn upload_decoded(mut cache: GraphicsCache, host: u64, decoded: mdcore.DecodedImage, mtime_ns: u64, size: u64, is_remote: bool) -> CachedImage needs { HostFfi } {
+    let fids: Vec<u64> = Vec.new<u64>()
+    let fdelays: Vec<u32> = Vec.new<u32>()
+    let w: u32 = 0u32
+    let hp: u32 = 0u32
+    for fr in decoded.frames {
+        let id = cache.next_img_id
+        cache.next_img_id = cache.next_img_id + 1u64
+        let ok = HostFfi.image_upload(host, id, fr.pixels.view_of(), fr.width.to_u64(), fr.height.to_u64())
+        if ok != 0u64 {
+            if w == 0u32 { w = fr.width; hp = fr.height }
+            fids.push(id)
+            fdelays.push(fr.delay_ms)
+        }
+    }
+    let primary_id = if fids.len() > 0u64 { fids[0u64] } else { 0u64 }
+    CachedImage {
+        host_id: primary_id,
+        width: w,
+        height: hp,
+        frame_ids: move fids,
+        frame_delays: move fdelays,
+        cur_frame: 0u64,
+        last_step_ms: 0.0,
+        failed: primary_id == 0u64,
+        mtime_ns,
+        size,
+        is_remote,
+    }
+}
+
+/// Load or fetch a local image synchronously on first visible draw (cached thereafter).
+pub fn GraphicsCache.ensure_local_image(mut cache: GraphicsCache, host: u64, full_path: str) -> Option<(u64, u32, u32)> needs { std.sys.Fs, HostFfi } {
+    if cache.images.get_view(full_path) is .Some(ci) {
+        if ci.failed { return .None }
+        let fid = if ci.cur_frame < ci.frame_ids.len() { ci.frame_ids[ci.cur_frame] } else { ci.host_id }
+        return .Some((fid, ci.width, ci.height))
+    }
+    let st = host_stat(full_path)
+    if !st.exists || st.is_dir || st.size > 67108864u64 {
+        cache.images.insert(full_path.clone(), CachedImage {
+            host_id: 0u64, width: 0u32, height: 0u32,
+            frame_ids: Vec.new<u64>(), frame_delays: Vec.new<u32>(),
+            cur_frame: 0u64, last_step_ms: 0.0, failed: true,
+            mtime_ns: st.mtime_ns, size: st.size, is_remote: false,
+        })
+        return .None
+    }
+    let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full_path)?) } catch { _ => .None }
+    if bytes_opt is .Some(bytes) {
+        let is_svg = full_path.ends_with(".svg") || full_path.ends_with(".SVG")
+        if mdcore.decode_image_bytes(bytes.view_of(), is_svg) is .Some(dec) {
+            let ci = upload_decoded(mut cache, host, dec, st.mtime_ns, st.size, false)
+            let res: Option<(u64, u32, u32)> = if ci.failed { .None } else { .Some((ci.host_id, ci.width, ci.height)) }
+            cache.images.insert(full_path.clone(), move ci)
+            return res
+        }
+    }
+    cache.images.insert(full_path.clone(), CachedImage {
+        host_id: 0u64, width: 0u32, height: 0u32,
+        frame_ids: Vec.new<u64>(), frame_delays: Vec.new<u32>(),
+        cur_frame: 0u64, last_step_ms: 0.0, failed: true,
+        mtime_ns: st.mtime_ns, size: st.size, is_remote: false,
+    })
+    .None
+}
+
+/// Fetch a remote HTTP(S) image asynchronously on a background thread (never blocks first frame!).
+pub fn GraphicsCache.ensure_remote_image(
+    mut cache: GraphicsCache,
+    host: u64,
+    url: str,
+) -> Option<(u64, u32, u32)> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, HostFfi } {
+    if cache.images.get_view(url) is .Some(ci) {
+        if ci.failed { return .None }
+        let fid = if ci.cur_frame < ci.frame_ids.len() { ci.frame_ids[ci.cur_frame] } else { ci.host_id }
+        return .Some((fid, ci.width, ci.height))
+    }
+    if !cache.remote_inflight.contains(url) {
+        let started = HostFfi.fetch_url_async(host, url)
+        if started != 0u64 {
+            cache.remote_inflight.insert(url.clone())
+        }
+        return .None
+    }
+    // Check if background fetch finished
+    let buf = std.bytes.Bytes.zeroed(4194304u64)
+    let st = HostFfi.fetch_poll(host, url, mut buf.slice_mut(0u64, 4194304u64))
+    if st == 0u64 {
+        return .None // still downloading in background
+    }
+    if st >= 2u64 {
+        let n = st - 2u64
+        if n > 0u64 {
+            let is_svg = url.ends_with(".svg") || url.contains(".svg?")
+            if mdcore.decode_image_bytes(buf.view_of()[0u64..n], is_svg) is .Some(dec) {
+                let ci = upload_decoded(mut cache, host, dec, 0u64, n, true)
+                let res: Option<(u64, u32, u32)> = if ci.failed { .None } else { .Some((ci.host_id, ci.width, ci.height)) }
+                cache.images.insert(url.clone(), move ci)
+                return res
+            }
+        }
+    }
+    cache.images.insert(url.clone(), CachedImage {
+        host_id: 0u64, width: 0u32, height: 0u32,
+        frame_ids: Vec.new<u64>(), frame_delays: Vec.new<u32>(),
+        cur_frame: 0u64, last_step_ms: 0.0, failed: true,
+        mtime_ns: 0u64, size: 0u64, is_remote: true,
+    })
+    .None
+}
+
+/// Advance animated GIFs if any frame delay has elapsed. Returns `true` if a redraw is needed.
+pub fn GraphicsCache.tick_animations(mut cache: GraphicsCache, now_ms: f64) -> bool {
+    let changed = false
+    let keys: Vec<str> = Vec.new<str>()
+    cache.images.for_each() { k, v =>
+        if v.frame_ids.len() > 1u64 { keys.push(k.clone()) }
+    }
+    for k in keys {
+        if cache.images.remove(k) is .Some(ci) {
+            let idx = ci.cur_frame
+            let delay = if idx < ci.frame_delays.len() { ci.frame_delays[idx].to_f64() } else { 100.0 }
+            if ci.last_step_ms == 0.0 {
+                ci.last_step_ms = now_ms
+            } else if now_ms - ci.last_step_ms >= delay {
+                ci.cur_frame = (ci.cur_frame + 1u64) % ci.frame_ids.len()
+                ci.last_step_ms = now_ms
+                changed = true
+            }
+            cache.images.insert(k.clone(), move ci)
+        }
+    }
+    changed
+}
+
+/// Forget local images (all if `force_all`, or only those whose stat changed on disk).
+pub fn GraphicsCache.forget_local_images(mut cache: GraphicsCache, host: u64, force_all: bool) needs { HostFfi } {
+    let drop_keys: Vec<str> = Vec.new<str>()
+    cache.images.for_each() { k, v =>
+        if !v.is_remote {
+            if force_all {
+                drop_keys.push(k.clone())
+            } else {
+                let st = host_stat(k)
+                if st.mtime_ns != v.mtime_ns || st.size != v.size || (!st.exists && !v.failed) {
+                    drop_keys.push(k.clone())
+                }
+            }
+        }
+    }
+    for k in drop_keys {
+        if cache.images.remove(k) is .Some(ci) {
+            for fid in ci.frame_ids { HostFfi.image_free(host, fid) }
+        }
+    }
+}
+
+/// Ensure display math `MathBox` is laid out and cached.
+pub fn GraphicsCache.ensure_math(mut cache: GraphicsCache, tex: str, font_size: f32) -> (f64, f64, bool) {
+    let key = "${font_size}:${tex}"
+    if cache.maths.get_view(key) is .Some(cm) {
+        return (cm.width.to_f64(), (cm.height + cm.depth).to_f64(), cm.valid)
+    }
+    if mdcore.layout_display_math(tex, font_size) is .Some(mb) {
+        let w = mb.width
+        let h = mb.height
+        let d = mb.depth
+        cache.maths.insert(key.clone(), CachedMath {
+            key, valid: true, width: w, height: h, depth: d, mbox: .Some(move mb),
+        })
+        (w.to_f64(), (h + d).to_f64(), true)
+    } else {
+        cache.maths.insert(key.clone(), CachedMath {
+            key, valid: false, width: 0.0f32, height: 0.0f32, depth: 0.0f32, mbox: .None,
+        })
+        (0.0, 0.0, false)
+    }
+}
+
+/// Draw a cached display math `MathBox` directly onto Cairo at `(origin_x, origin_y)`.
+pub fn GraphicsCache.draw_math(cache: GraphicsCache, host: u64, tex: str, font_size: f32, origin_x: f64, origin_y: f64, ink_rgba: u32) -> bool needs { HostFfi } {
+    let key = "${font_size}:${tex}"
+    let .Some(cm) = cache.maths.get_view(key) else { return false }
+    if !cm.valid { return false }
+    let .Some(mb) = cm.mbox else { return false }
+    let baseline_y = origin_y + mb.height.to_f64()
+    for item in mb.items {
+        match item {
+            .Rule { x, y, width, height } => {
+                let top_y = baseline_y - (y + height).to_f64()
+                HostFfi.fill_rect(host, origin_x + x.to_f64(), top_y, width.to_f64(), height.to_f64(), 0.0, ink_rgba)
+            }
+            .Glyph { x, y, size, codepoint, .. } => {
+                let b = std.bytes.Bytes.with_capacity(4u64)
+                let cp = codepoint
+                if cp < 0x80u32 {
+                    b.push_byte(cp.to_u8())
+                } else if cp < 0x800u32 {
+                    b.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+                    b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+                } else if cp < 0x10000u32 {
+                    b.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+                    b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+                    b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+                } else {
+                    b.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+                    b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+                    b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+                    b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+                }
+                HostFfi.draw_glyph_text(host, origin_x + x.to_f64(), baseline_y - y.to_f64(), b.view_of(), size.to_f64(), 0u64, ink_rgba)
+            }
+            .Text { x, y, size, byte_off, byte_len } => {
+                let st = byte_off.to_u64()
+                let en = st + byte_len.to_u64()
+                let tb: [u8] = mb.text
+                if en <= tb.len() && st < en {
+                    HostFfi.draw_glyph_text(host, origin_x + x.to_f64(), baseline_y - y.to_f64(), tb[st..en], size.to_f64(), 0u64, ink_rgba)
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Ensure a Mermaid diagram `MermaidRender` is laid out and cached.
+pub fn GraphicsCache.ensure_mermaid(mut cache: GraphicsCache, src: str, dark: bool) -> (f64, f64, bool) {
+    let tag = if dark { "D:" } else { "L:" }
+    let key = "${tag}${src}"
+    if cache.mermaids.get_view(key) is .Some(cm) {
+        return (cm.width, cm.height, cm.valid)
+    }
+    if mdcore.layout_mermaid_diagram(src, dark) is .Some(mr) {
+        let w = mr.width
+        let h = mr.height
+        cache.mermaids.insert(key.clone(), CachedMermaid {
+            key, valid: true, width: w, height: h, render: .Some(move mr),
+        })
+        (w, h, true)
+    } else {
+        cache.mermaids.insert(key.clone(), CachedMermaid {
+            key, valid: false, width: 0.0, height: 0.0, render: .None,
+        })
+        (0.0, 0.0, false)
+    }
+}
+
+/// Draw a cached Mermaid diagram directly onto Cairo with zoom scaling!
+pub fn GraphicsCache.draw_mermaid(cache: GraphicsCache, host: u64, src: str, dark: bool, ox: f64, oy: f64, scale: f64) -> bool needs { HostFfi } {
+    let tag = if dark { "D:" } else { "L:" }
+    let key = "${tag}${src}"
+    let .Some(cm) = cache.mermaids.get_view(key) else { return false }
+    if !cm.valid { return false }
+    let .Some(mr) = cm.render else { return false }
+
+    let empty_spans: [u8; 0] = []
+    for cmd in mr.cmds {
+        match cmd {
+            .FillRect { x, y, w, h, r, rgba } => {
+                HostFfi.fill_rect(host, ox + x * scale, oy + y * scale, w * scale, h * scale, r * scale, rgba)
+            }
+            .StrokeRect { x, y, w, h, r, lw, rgba } => {
+                HostFfi.stroke_rect(host, ox + x * scale, oy + y * scale, w * scale, h * scale, r * scale, lw * scale, rgba)
+            }
+            .Line { x0, y0, x1, y1, lw, rgba, dash } => {
+                HostFfi.draw_line(host, ox + x0 * scale, oy + y0 * scale, ox + x1 * scale, oy + y1 * scale, lw * scale, rgba, dash * scale)
+            }
+            .QuadBezier { x0, y0, cx, cy, x1, y1, lw, rgba, dash } => {
+                HostFfi.draw_quad_bezier(host, ox + x0 * scale, oy + y0 * scale, ox + cx * scale, oy + cy * scale, ox + x1 * scale, oy + y1 * scale, lw * scale, rgba, dash * scale)
+            }
+            .Arc { cx, cy, rad, a0, a1, lw, rgba } => {
+                HostFfi.draw_arc(host, ox + cx * scale, oy + cy * scale, rad * scale, a0, a1, lw * scale, rgba)
+            }
+            .FillTri { x0, y0, x1, y1, x2, y2, rgba } => {
+                HostFfi.fill_tri(host, ox + x0 * scale, oy + y0 * scale, ox + x1 * scale, oy + y1 * scale, ox + x2 * scale, oy + y2 * scale, rgba)
+            }
+            .FillCircle { cx, cy, rx, ry, rgba } => {
+                HostFfi.fill_circle(host, ox + cx * scale, oy + cy * scale, rx * scale, ry * scale, rgba)
+            }
+            .StrokeCircle { cx, cy, rx, ry, lw, rgba, dash } => {
+                HostFfi.stroke_circle(host, ox + cx * scale, oy + cy * scale, rx * scale, ry * scale, lw * scale, rgba, dash * scale)
+            }
+            .FillWedge { cx, cy, rad, a0, a1, rgba } => {
+                HostFfi.fill_wedge(host, ox + cx * scale, oy + cy * scale, rad * scale, a0, a1, rgba)
+            }
+            .Text { x, y, w, text, size, mono, bold, align, rgba } => {
+                let is_mono: u64 = if mono { 1u64 } else { 0u64 }
+                if bold {
+                    let sp = std.bytes.Bytes.with_capacity(24u64)
+                    push_span_rec(mut sp, 0u64, text.len(), rgba, 0u32, SPAN_BOLD)
+                    let _ = HostFfi.text_draw(host, ox + x * scale, oy + y * scale, text, sp.view_of(), w * scale, size * scale, is_mono, align.to_u64(), rgba)
+                } else {
+                    let _ = HostFfi.text_draw(host, ox + x * scale, oy + y * scale, text, empty_spans, w * scale, size * scale, is_mono, align.to_u64(), rgba)
+                }
+            }
+        }
+    }
+    true
+}

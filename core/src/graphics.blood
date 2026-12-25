@@ -1,0 +1,142 @@
+namespace mdcore
+
+/// Decoded RGBA8 image frame (with optional animation delay in ms for GIFs).
+pub struct DecodedFrame {
+    pub width: u32
+    pub height: u32
+    pub delay_ms: u32
+    pub pixels: Vec<u8>
+}
+
+pub struct DecodedImage {
+    pub frames: Vec<DecodedFrame>
+}
+
+/// Decode any supported image format (PNG, JPEG, GIF including animations, WebP, BMP, QOI, PPM, or SVG)
+/// into straight RGBA8 frames.
+pub fn decode_image_bytes(bytes: [u8], is_svg: bool) -> Option<DecodedImage> {
+    if bytes.is_empty() { return .None }
+    if is_svg || (bytes.len() >= 4u64 && bytes[0u64] == '<' && (std.bytes.find(bytes, 0u64, if bytes.len() < 256u64 { bytes.len() } else { 256u64 }, b"<svg") < 256u64)) {
+        let surf_res: Option<svg.Surface> = try { .Some(svg.render(bytes, 0u64, 0u64)?) } catch { _ => .None }
+        if surf_res is .Some(surf) {
+            let frames: Vec<DecodedFrame> = Vec.new<DecodedFrame>()
+            frames.push(DecodedFrame {
+                width: surf.width.to_u32(),
+                height: surf.height.to_u32(),
+                delay_ms: 0u32,
+                pixels: move surf.pixels,
+            })
+            return .Some(DecodedImage { frames })
+        }
+        return .None
+    }
+
+    // Check GIF magic for multi-frame animations
+    if bytes.len() >= 6u64 && bytes[0u64] == 'G' && bytes[1u64] == 'I' && bytes[2u64] == 'F' {
+        let gif_res: Option<DecodedImage> = try {
+            let reader = image.gif_open(bytes, image.Caps.default())?
+            let frames: Vec<DecodedFrame> = Vec.new<DecodedFrame>()
+            let max_frames: u64 = 120u64
+            while frames.len() < max_frames {
+                if image.gif_next(bytes, mut reader)? is .Some(fr) {
+                    let delay = if fr.delay_ms == 0u32 { 100u32 } else { fr.delay_ms }
+                    frames.push(DecodedFrame {
+                        width: reader.frame.w,
+                        height: reader.frame.h,
+                        delay_ms: delay,
+                        pixels: reader.frame.pixels.clone(),
+                    })
+                } else {
+                    break
+                }
+            }
+            if frames.len() > 0u64 { .Some(DecodedImage { frames }) } else { .None }
+        } catch { _ => .None }
+        if gif_res.is_some() { return gif_res }
+    }
+
+    // Standard single-frame decode (PNG, JPEG, WebP, BMP, QOI, PPM)
+    let img_res: Option<image.Image> = try { .Some(image.decode(bytes, image.Caps.default())?) } catch { _ => .None }
+    if img_res is .Some(img) {
+        let frames: Vec<DecodedFrame> = Vec.new<DecodedFrame>()
+        frames.push(DecodedFrame {
+            width: img.w,
+            height: img.h,
+            delay_ms: 0u32,
+            pixels: move img.pixels,
+        })
+        return .Some(DecodedImage { frames })
+    }
+    .None
+}
+
+/// Normalize extended LaTeX macros (`\boldsymbol`, `\mathcal`, `\displaystyle`, `\mathsf`, `\operatorname`)
+/// into forms supported by Blood's `math.tex` typesetter so complex formulas never fall back to raw text.
+priv fn normalize_display_latex(tex: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(tex.len() + 32u64)
+    let b: [u8] = tex
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n {
+        if b[i] == '\\' {
+            let rem = tex[i..n]
+            if rem.starts_with("\\displaystyle") {
+                i = i + 13u64
+                if i < n && b[i] == ' ' { i = i + 1u64 }
+                continue
+            }
+            if rem.starts_with("\\boldsymbol") {
+                out.push_str("\\mathbf")
+                i = i + 11u64
+                continue
+            }
+            if rem.starts_with("\\operatorname") {
+                out.push_str("\\mathrm")
+                i = i + 13u64
+                continue
+            }
+            if rem.starts_with("\\mathcal") {
+                out.push_str("\\mathrm")
+                i = i + 8u64
+                continue
+            }
+            if rem.starts_with("\\mathsf") {
+                i = i + 7u64
+                // Handle both `\mathsf{T}` and bare `\mathsf T`
+                while i < n && b[i] == ' ' { i = i + 1u64 }
+                if i < n && b[i] == '{' {
+                    out.push_str("\\mathrm")
+                } else if i < n {
+                    out.push_str("\\mathrm{")
+                    out.push_byte(b[i])
+                    out.push_byte('}')
+                    i = i + 1u64
+                }
+                continue
+            }
+            if rem.starts_with("\\dfrac") {
+                out.push_str("\\frac")
+                i = i + 6u64
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? tex.clone()
+}
+
+/// Layout a display LaTeX formula using Blood's pure `math.tex` typesetter.
+pub fn layout_display_math(tex: str, font_size: f32) -> Option<math.tex.MathBox> {
+    let norm = normalize_display_latex(tex)
+    try {
+        .Some(math.tex.typeset(norm, math.tex.LayoutOptions.display(font_size))?)
+    } catch {
+        _ => .None
+    }
+}
+
+/// Layout any supported Mermaid diagram (all 13 diagram types!) into a vector `MermaidRender`.
+pub fn layout_mermaid_diagram(src: str, dark: bool) -> Option<MermaidRender> {
+    render_mermaid_any(src, dark)
+}

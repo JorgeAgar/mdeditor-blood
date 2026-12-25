@@ -1,0 +1,162 @@
+namespace mdcore
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+pub fn Rgba.rgb(hex: u32) -> Rgba {
+    Rgba {
+        r: ((hex >> 16u32) & 0xffu32).to_u8(),
+        g: ((hex >> 8u32) & 0xffu32).to_u8(),
+        b: (hex & 0xffu32).to_u8(),
+        a: 255u8,
+    }
+}
+
+pub fn Rgba.with_alpha(c: Rgba, a: u8) -> Rgba {
+    Rgba { r: c.r, g: c.g, b: c.b, a }
+}
+
+pub fn Rgba.pack(c: Rgba) -> u32 {
+    (c.r.to_u32() << 24u32)
+        | (c.g.to_u32() << 16u32)
+        | (c.b.to_u32() << 8u32)
+        | c.a.to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SyntaxPalette {
+    pub keyword: Rgba
+    pub ty: Rgba
+    pub function: Rgba
+    pub string: Rgba
+    pub number: Rgba
+    pub comment: Rgba
+    pub constant: Rgba
+    pub attr: Rgba
+    pub variable: Rgba
+    pub tag: Rgba
+    pub property: Rgba
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Theme {
+    pub dark: bool
+    pub bg: Rgba
+    pub fg: Rgba
+    pub muted: Rgba
+    pub border: Rgba
+    pub link: Rgba
+    pub code_bg: Rgba
+    pub bar_bg: Rgba
+    pub hover: Rgba
+    pub accent: Rgba
+    pub selection: Rgba
+    pub note: Rgba
+    pub tip: Rgba
+    pub important: Rgba
+    pub warning: Rgba
+    pub caution: Rgba
+    pub syntax: SyntaxPalette
+}
+
+pub fn Theme.dark() -> Theme {
+    Theme {
+        dark: true,
+        bg: Rgba.rgb(0x282c34u32),
+        fg: Rgba.rgb(0xdce0e5u32),
+        muted: Rgba.rgb(0x878a98u32),
+        border: Rgba.rgb(0x3d424du32),
+        link: Rgba.rgb(0x74ade8u32),
+        code_bg: Rgba.rgb(0x2f343eu32),
+        bar_bg: Rgba.rgb(0x21242bu32),
+        hover: Rgba.rgb(0x363c46u32),
+        accent: Rgba.rgb(0x74ade8u32),
+        selection: Rgba.rgb(0x74ade8u32).with_alpha(77u8),
+        note: Rgba.rgb(0x74ade8u32),
+        tip: Rgba.rgb(0xa1c181u32),
+        important: Rgba.rgb(0xb477cfu32),
+        warning: Rgba.rgb(0xdec184u32),
+        caution: Rgba.rgb(0xd07277u32),
+        syntax: SyntaxPalette {
+            keyword: Rgba.rgb(0xb477cfu32),
+            ty: Rgba.rgb(0x6eb4bfu32),
+            function: Rgba.rgb(0x73ade9u32),
+            string: Rgba.rgb(0xa1c181u32),
+            number: Rgba.rgb(0xbf956au32),
+            comment: Rgba.rgb(0x878e98u32),
+            constant: Rgba.rgb(0xdfc184u32),
+            attr: Rgba.rgb(0x74ade8u32),
+            variable: Rgba.rgb(0xd07277u32),
+            tag: Rgba.rgb(0x74ade8u32),
+            property: Rgba.rgb(0xd07277u32),
+        },
+    }
+}
+
+pub fn Theme.light() -> Theme {
+    Theme {
+        dark: false,
+        bg: Rgba.rgb(0xfafafau32),
+        fg: Rgba.rgb(0x242529u32),
+        muted: Rgba.rgb(0x7e8087u32),
+        border: Rgba.rgb(0xdcdcddu32),
+        link: Rgba.rgb(0x5c78e2u32),
+        code_bg: Rgba.rgb(0xefeff0u32),
+        bar_bg: Rgba.rgb(0xebebecu32),
+        hover: Rgba.rgb(0xdfdfe0u32),
+        accent: Rgba.rgb(0x5c78e2u32),
+        selection: Rgba.rgb(0x5c78e2u32).with_alpha(64u8),
+        note: Rgba.rgb(0x5c78e2u32),
+        tip: Rgba.rgb(0x669f59u32),
+        important: Rgba.rgb(0x9f4fc4u32),
+        warning: Rgba.rgb(0xa48819u32),
+        caution: Rgba.rgb(0xd3604fu32),
+        syntax: SyntaxPalette {
+            keyword: Rgba.rgb(0xa449abu32),
+            ty: Rgba.rgb(0x3882b7u32),
+            function: Rgba.rgb(0x5b79e3u32),
+            string: Rgba.rgb(0x649f57u32),
+            number: Rgba.rgb(0xad6e25u32),
+            comment: Rgba.rgb(0x8c8e94u32),
+            constant: Rgba.rgb(0xc18401u32),
+            attr: Rgba.rgb(0x5c78e2u32),
+            variable: Rgba.rgb(0xd3604fu32),
+            tag: Rgba.rgb(0x5c78e2u32),
+            property: Rgba.rgb(0xd3604fu32),
+        },
+    }
+}
+
+pub fn Theme.callout(t: Theme, k: Callout) -> Rgba {
+    match k {
+        .Note => t.note,
+        .Tip => t.tip,
+        .Important => t.important,
+        .Warning => t.warning,
+        .Caution => t.caution,
+    }
+}
+
+pub fn Theme.token(t: Theme, tok: Tok) -> Rgba {
+    match tok {
+        .Keyword => t.syntax.keyword,
+        .Type => t.syntax.ty,
+        .Function => t.syntax.function,
+        .String => t.syntax.string,
+        .Number => t.syntax.number,
+        .Comment => t.syntax.comment,
+        .Constant => t.syntax.constant,
+        .Attr => t.syntax.attr,
+        .Variable => t.syntax.variable,
+        .Tag => t.syntax.tag,
+        .Property => t.syntax.property,
+        .Inserted => t.tip,
+        .Deleted => t.caution,
+        .Meta => t.muted,
+    }
+}

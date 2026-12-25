@@ -1,0 +1,279 @@
+namespace mdcore
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ThemeMode {
+    System
+    Light
+    Dark
+}
+
+pub fn ThemeMode.as_str(m: ThemeMode) -> str {
+    match m {
+        .System => "system",
+        .Light => "light",
+        .Dark => "dark",
+    }
+}
+
+/// Public ASCII lowercasing helper for UI case-insensitive matching.
+pub fn ascii_lower(s: str) -> str {
+    ascii_lower_str(s)
+}
+
+pub fn ThemeMode.from_str(s: str) -> ThemeMode {
+    match ascii_lower_str(s) {
+        "light" => .Light,
+        "dark" => .Dark,
+        _ => .System,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Preferences {
+    pub theme: ThemeMode
+    pub ui_font: Option<str>
+    pub mono_font: Option<str>
+    pub zoom: i64
+    pub tab_title_limit: u64
+    pub vim_mode: bool
+    pub keybinds: Map<str, str>
+}
+
+pub fn Preferences.default() -> Preferences {
+    Preferences {
+        theme: .System,
+        ui_font: .None,
+        mono_font: .None,
+        zoom: 100i64,
+        tab_title_limit: 30u64,
+        vim_mode: false,
+        keybinds: Map.new<str, str>(),
+    }
+}
+
+pub fn clamp_zoom(z: i64) -> i64 {
+    let rounded = ((z + 5i64) / 10i64) * 10i64
+    if rounded < 50i64 { 50i64 } else if rounded > 200i64 { 200i64 } else { rounded }
+}
+
+pub fn clamp_tab_limit(limit: u64) -> u64 {
+    if limit < 4u64 { 4u64 } else if limit > 255u64 { 255u64 } else { limit }
+}
+
+pub fn Preferences.zoom_step(mut p: Preferences, delta: i64) {
+    p.zoom = clamp_zoom(p.zoom + delta)
+}
+
+pub fn Preferences.zoom_scale(p: Preferences) -> f64 {
+    p.zoom.to_f64() / 100.0
+}
+
+pub fn Preferences.effective_binding(p: Preferences, default_stroke: str) -> str {
+    if p.keybinds.get_view(default_stroke) is .Some(custom) {
+        custom.to_owned()
+    } else {
+        default_stroke.clone()
+    }
+}
+
+/// Format a normalized stroke (e.g. `"ctrl-shift-s"`, `"ctrl-pagedown"`, `"f5"`) for UI display.
+pub fn format_stroke_label(stroke: str) -> str {
+    if stroke.is_empty() { return "Unbound" }
+    let parts = stroke.split("-")
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n = parts.len()
+    while i < n {
+        if i > 0u64 { out.push_byte('+') }
+        let p = parts[i]
+        // Handle trailing `-` key (e.g. `ctrl--` splits into ["ctrl", "", ""])
+        if p.is_empty() && i + 1u64 < n && parts[i + 1u64].is_empty() {
+            out.push_byte('-')
+            break
+        }
+        let low = ascii_lower_str(p)
+        match low {
+            "ctrl" => out.push_str("Ctrl"),
+            "shift" => out.push_str("Shift"),
+            "alt" => out.push_str("Alt"),
+            "super" | "cmd" => out.push_str("Super"),
+            "tab" => out.push_str("Tab"),
+            "pagedown" => out.push_str("PgDn"),
+            "pageup" => out.push_str("PgUp"),
+            "return" | "enter" => out.push_str("Enter"),
+            "escape" => out.push_str("Esc"),
+            "backspace" => out.push_str("Backspace"),
+            "delete" => out.push_str("Del"),
+            "space" => out.push_str("Space"),
+            "up" => out.push_str("Up"),
+            "down" => out.push_str("Down"),
+            "left" => out.push_str("Left"),
+            "right" => out.push_str("Right"),
+            "home" => out.push_str("Home"),
+            "end" => out.push_str("End"),
+            _ => {
+                if p.len() == 1u64 {
+                    let b: [u8] = p
+                    let c = b[0u64]
+                    if c >= 'a' && c <= 'z' { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+                } else if low.starts_with("f") && low.len() <= 3u64 {
+                    out.push_byte('F')
+                    out.push_str(low[1u64..low.len()])
+                } else {
+                    out.push_str(p)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? stroke.clone()
+}
+
+/// All rebindable default strokes supported by `mdeditor-rs`.
+pub fn all_keybind_defaults() -> Vec<str> {
+    [
+        "ctrl-e", "ctrl-s", "ctrl-shift-s", "ctrl-n", "ctrl-o", "ctrl-w",
+        "ctrl-tab", "ctrl-pagedown", "ctrl-shift-tab", "ctrl-pageup",
+        "ctrl-r", "f5", "ctrl-q", "ctrl-,",
+        "ctrl-+", "ctrl-=", "ctrl--",
+        "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5",
+        "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9", "ctrl-0",
+        "ctrl-j", "ctrl-k",
+    ]
+}
+
+/// Validate a candidate keybind override. Returns `.Some(error_message)` if invalid/conflicting.
+pub fn validate_keybind(prefs: Preferences, default_key: str, candidate: str) -> Option<str> {
+    let norm = ascii_lower_str(candidate)
+    if norm.is_empty() { return .None }
+    // Reserved core editing shortcuts cannot be stolen
+    if norm == "ctrl-c" || norm == "ctrl-x" || norm == "ctrl-v" || norm == "ctrl-a"
+        || norm == "ctrl-z" || norm == "ctrl-y" || norm == "ctrl-shift-z"
+        || norm == "ctrl-b" || norm == "ctrl-i" {
+        return .Some("${format_stroke_label(norm)} is reserved for text editing.")
+    }
+    if prefs.vim_mode && norm == "ctrl-r" {
+        return .Some("Ctrl+R is reserved for redo in Vim mode.")
+    }
+    for dk in all_keybind_defaults() {
+        if dk == default_key { continue }
+        if !prefs.vim_mode && (dk == "ctrl-j" || dk == "ctrl-k") { continue }
+        if ascii_lower_str(prefs.effective_binding(dk)) == norm {
+            return .Some("${format_stroke_label(norm)} is already assigned.")
+        }
+    }
+    .None
+}
+
+/// Validate full preferences before saving (e.g. Vim + `ctrl-r` conflict).
+pub fn validate_preferences(prefs: Preferences) -> Option<str> {
+    if prefs.vim_mode {
+        for dk in all_keybind_defaults() {
+            // Default ctrl-r is suppressed automatically in Vim mode, but an explicit custom ctrl-r conflicts
+            if dk != "ctrl-r" && ascii_lower_str(prefs.effective_binding(dk)) == "ctrl-r" {
+                return .Some("Ctrl+R is reserved for redo in Vim mode.")
+            }
+            if dk == "ctrl-r" {
+                let custom_opt: Option<str> = if prefs.keybinds.get_view("ctrl-r") is .Some(c) { .Some(c.to_owned()) } else { .None }
+                if custom_opt is .Some(custom) && ascii_lower_str(custom) == "ctrl-r" {
+                    return .Some("Ctrl+R is reserved for redo in Vim mode.")
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Parse `~/.config/mdeditor/settings.json` (100% schema-compatible with `mdeditor-rs`).
+pub fn Preferences.from_json(json_str: str) -> Preferences {
+    let p = Preferences.default()
+    let data: [u8] = json_str
+    let cur = std.json.Cursor.new(data)
+
+    let theme_s: Option<str> = try { .Some(cur.field("theme")?.as_str()?) } catch { _ => .None }
+    if theme_s is .Some(ts) { p.theme = ThemeMode.from_str(ts) }
+
+    let ui_f: Option<str> = try { .Some(cur.field("ui_font")?.as_str()?) } catch { _ => .None }
+    if ui_f is .Some(uf) && !uf.trim().is_empty() { p.ui_font = .Some(uf) }
+
+    let mono_f: Option<str> = try { .Some(cur.field("mono_font")?.as_str()?) } catch { _ => .None }
+    if mono_f is .Some(mf) && !mf.trim().is_empty() { p.mono_font = .Some(mf) }
+
+    let zm: Option<i64> = try { .Some(cur.field("zoom")?.as_i64()?) } catch { _ => .None }
+    if zm is .Some(z) { p.zoom = clamp_zoom(z) }
+
+    let tl: Option<u64> = try { .Some(cur.field("tab_title_limit")?.as_u64()?) } catch { _ => .None }
+    if tl is .Some(t) { p.tab_title_limit = clamp_tab_limit(t) }
+
+    // Rust uses `"vim"` (fallback `"vim_mode"` for backwards compatibility)
+    let vm_rust: Option<bool> = try { .Some(cur.field("vim")?.as_bool()?) } catch { _ => .None }
+    if vm_rust is .Some(v) {
+        p.vim_mode = v
+    } else {
+        let vm_old: Option<bool> = try { .Some(cur.field("vim_mode")?.as_bool()?) } catch { _ => .None }
+        if vm_old is .Some(v) { p.vim_mode = v }
+    }
+
+    let kb_cur: Option<std.json.Cursor> = try { .Some(cur.field("keybinds")?) } catch { _ => .None }
+    if kb_cur is .Some(kc) {
+        for k in all_keybind_defaults() {
+            let val: Option<str> = try { .Some(kc.field(k)?.as_str()?) } catch { _ => .None }
+            if val is .Some(v) {
+                p.keybinds.insert(k.clone(), ascii_lower_str(v.trim()))
+            }
+        }
+    }
+    p
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}
+
+/// Serialize `Preferences` to formatted JSON 100% compatible with `mdeditor-rs` (`"vim"` key).
+pub fn Preferences.to_json(p: Preferences) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\n")
+    out.push_str("  \"theme\": ")
+    push_json_str(mut out, p.theme.as_str())
+    if p.ui_font is .Some(uf) {
+        out.push_str(",\n  \"ui_font\": ")
+        push_json_str(mut out, uf)
+    }
+    if p.mono_font is .Some(mf) {
+        out.push_str(",\n  \"mono_font\": ")
+        push_json_str(mut out, mf)
+    }
+    out.push_str(",\n  \"zoom\": ")
+    out.push_i64(p.zoom)
+    out.push_str(",\n  \"tab_title_limit\": ")
+    out.push_u64(p.tab_title_limit)
+    out.push_str(",\n  \"vim\": ")
+    out.push_str(if p.vim_mode { "true" } else { "false" })
+    if p.keybinds.len() > 0u64 {
+        out.push_str(",\n  \"keybinds\": {\n")
+        let first = true
+        p.keybinds.for_each() { k, v =>
+            if !first { out.push_str(",\n") }
+            first = false
+            out.push_str("    ")
+            push_json_str(mut out, k)
+            out.push_str(": ")
+            push_json_str(mut out, v)
+        }
+        out.push_str("\n  }")
+    }
+    out.push_str("\n}\n")
+    std.bytes.Bytes.into_str(move out) ?? "{}\n"
+}

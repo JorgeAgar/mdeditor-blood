@@ -1,0 +1,221 @@
+namespace mdcore
+
+pub const CODE_CHUNK_LINES: u64 = 64u64
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Place {
+    pub block: u64
+    pub child: Option<u64>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RowKind {
+    Block { block: u64 }
+    TableHeader { block: u64 }
+    TableRow { block: u64, row: u64, last: bool }
+    ListItem { block: u64, item: u64, last: bool }
+    CodeChunk { block: u64, chunk: u64, line_start: u64, line_end: u64, byte_start: u64, byte_end: u64, last: bool }
+    QuoteCallout { block: u64, has_children: bool }
+    QuoteChild { block: u64, child: u64, first: bool, last: bool }
+}
+
+@derive(Eq, Show)
+pub struct Rows {
+    pub items: Vec<RowKind>
+    pub block_start: Vec<u64>
+}
+
+pub fn Rows.len(r: Rows) -> u64 {
+    r.items.len()
+}
+
+pub fn Rows.is_empty(r: Rows) -> bool {
+    r.items.is_empty()
+}
+
+pub fn RowKind.block_index(rk: RowKind) -> u64 {
+    match rk {
+        .Block { block } => block,
+        .TableHeader { block } => block,
+        .TableRow { block, .. } => block,
+        .ListItem { block, .. } => block,
+        .CodeChunk { block, .. } => block,
+        .QuoteCallout { block, .. } => block,
+        .QuoteChild { block, .. } => block,
+    }
+}
+
+/// Build virtualized rows from a parsed `Document`.
+pub fn Rows.from_document(doc: Document) -> Rows {
+    let items: Vec<RowKind> = Vec.with_capacity<RowKind>(doc.blocks.len() + 8u64)
+    let block_start: Vec<u64> = Vec.with_capacity<u64>(doc.blocks.len())
+
+    for bi in 0u64..doc.blocks.len() {
+        block_start.push(items.len())
+        match doc.blocks[bi] {
+            .Table { rows, .. } => {
+                items.push(.TableHeader { block: bi })
+                let rn = rows.len()
+                for ri in 0u64..rn {
+                    items.push(.TableRow { block: bi, row: ri, last: ri + 1u64 == rn })
+                }
+            }
+            .List { items: litems, .. } => {
+                let ln = litems.len()
+                if ln == 0u64 {
+                    items.push(.Block { block: bi })
+                } else {
+                    for li in 0u64..ln {
+                        items.push(.ListItem { block: bi, item: li, last: li + 1u64 == ln })
+                    }
+                }
+            }
+            .Code { code, .. } => {
+                let cb: [u8] = code
+                let line_starts: Vec<u64> = Vec.new<u64>()
+                line_starts.push(0u64)
+                for p in 0u64..cb.len() {
+                    if cb[p] == '\n' { line_starts.push(p + 1u64) }
+                }
+                let total_lines = line_starts.len()
+                if total_lines <= CODE_CHUNK_LINES {
+                    items.push(.Block { block: bi })
+                } else {
+                    let chunk: u64 = 0u64
+                    let ls: u64 = 0u64
+                    while ls < total_lines {
+                        let le = if ls + CODE_CHUNK_LINES < total_lines { ls + CODE_CHUNK_LINES } else { total_lines }
+                        let bstart = line_starts[ls]
+                        let bend = if le < total_lines {
+                            let next_st = line_starts[le]
+                            if next_st > 0u64 { next_st - 1u64 } else { 0u64 }
+                        } else {
+                            cb.len()
+                        }
+                        items.push(.CodeChunk {
+                            block: bi,
+                            chunk,
+                            line_start: ls,
+                            line_end: le,
+                            byte_start: bstart,
+                            byte_end: bend,
+                            last: le == total_lines,
+                        })
+                        ls = le
+                        chunk = chunk + 1u64
+                    }
+                }
+            }
+            .Quote { callout, blocks: qblocks } => {
+                let qn = qblocks.len()
+                if qn <= 1u64 && callout.is_none() {
+                    items.push(.Block { block: bi })
+                } else {
+                    if callout.is_some() {
+                        items.push(.QuoteCallout { block: bi, has_children: qn > 0u64 })
+                    }
+                    for qi in 0u64..qn {
+                        items.push(.QuoteChild {
+                            block: bi,
+                            child: qi,
+                            first: qi == 0u64 && callout.is_none(),
+                            last: qi + 1u64 == qn,
+                        })
+                    }
+                }
+            }
+            _ => {
+                items.push(.Block { block: bi })
+            }
+        }
+    }
+    Rows { items, block_start }
+}
+
+pub fn Rows.row_for_place(r: Rows, place: Place) -> u64 {
+    if place.block >= r.block_start.len() {
+        return if r.items.len() > 0u64 { r.items.len() - 1u64 } else { 0u64 }
+    }
+    let start = r.block_start[place.block]
+    if place.child is .Some(ci) {
+        let i = start
+        while i < r.items.len() && r.items[i].block_index() == place.block {
+            match r.items[i] {
+                .ListItem { item, .. } if item == ci => return i,
+                .QuoteChild { child, .. } if child == ci => return i,
+                .TableRow { row, .. } if row == ci => return i,
+                _ => (),
+            }
+            i = i + 1u64
+        }
+    }
+    start
+}
+
+/// Content-based block remapping on reload: finds where `old_ix` moved in `new_blocks`.
+pub fn find_moved_block(old_blocks: [Block], new_blocks: [Block], old_ix: u64) -> (u64, bool) {
+    let on = old_blocks.len()
+    let nn = new_blocks.len()
+    if nn == 0u64 { return (0u64, false) }
+    if old_ix >= on { return (nn - 1u64, false) }
+
+    // Common prefix
+    let pref: u64 = 0u64
+    let min_n = if on < nn { on } else { nn }
+    while pref < min_n && old_blocks[pref] == new_blocks[pref] {
+        pref = pref + 1u64
+    }
+    if old_ix < pref { return (old_ix, true) }
+
+    // Common suffix
+    let suff: u64 = 0u64
+    while suff < (min_n - pref) && old_blocks[on - 1u64 - suff] == new_blocks[nn - 1u64 - suff] {
+        suff = suff + 1u64
+    }
+    if old_ix >= on - suff {
+        return (nn - (on - old_ix), true)
+    }
+
+    // Search changed middle for exact content match nearest to proportional guess
+    let old_mid_end = on - suff
+    let new_mid_end = nn - suff
+    let guess = if old_mid_end > pref {
+        pref + ((old_ix - pref) * (new_mid_end - pref)) / (old_mid_end - pref)
+    } else {
+        pref
+    }
+    let best: Option<u64> = .None
+    let best_dist: u64 = 0xffff_ffff_ffff_ffffu64
+    for ni in pref..new_mid_end {
+        if new_blocks[ni] == old_blocks[old_ix] {
+            let dist = if ni >= guess { ni - guess } else { guess - ni }
+            if dist < best_dist {
+                best = .Some(ni)
+                best_dist = dist
+            }
+        }
+    }
+    if best is .Some(found) {
+        return (found, true)
+    }
+    let clamped = if guess < nn { guess } else { nn - 1u64 }
+    (clamped, false)
+}
+
+/// Remap a top visible row index when a document is reloaded.
+/// Returns `(new_row_index, keep_pixel_offset)`.
+pub fn remap_row(old_doc: Document, old_rows: Rows, new_doc: Document, new_rows: Rows, old_row: u64) -> (u64, bool) {
+    if new_rows.items.is_empty() { return (0u64, false) }
+    if old_row >= old_rows.items.len() { return (new_rows.items.len() - 1u64, false) }
+    let rk = old_rows.items[old_row]
+    let old_bi = rk.block_index()
+    let (new_bi, exact) = find_moved_block(old_doc.blocks.view_of(), new_doc.blocks.view_of(), old_bi)
+    let base = if new_bi < new_rows.block_start.len() { new_rows.block_start[new_bi] } else { 0u64 }
+    let sub_off = old_row - (if old_bi < old_rows.block_start.len() { old_rows.block_start[old_bi] } else { 0u64 })
+    let cand = base + sub_off
+    if cand < new_rows.items.len() && new_rows.items[cand].block_index() == new_bi {
+        (cand, exact)
+    } else {
+        (base, false)
+    }
+}

@@ -1,0 +1,1431 @@
+namespace mdcore
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VimMode {
+    Normal
+    Insert
+    Replace
+    VisualChar
+    VisualLine
+    VisualBlock
+    Command
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum YankKind {
+    Char
+    Line
+    Block
+}
+
+pub fn VimMode.label(m: VimMode) -> str {
+    match m {
+        .Normal => "NORMAL",
+        .Insert => "INSERT",
+        .Replace => "REPLACE",
+        .VisualChar => "VISUAL",
+        .VisualLine => "VISUAL LINE",
+        .VisualBlock => "VISUAL BLOCK",
+        .Command => ":",
+    }
+}
+
+@derive(Eq, Show)
+pub enum VimAction {
+    None
+    Consumed
+    Save
+    Quit { force: bool }
+    SaveQuit
+    GotoLine { line: u64 }
+    PageMove { pages: i64, half: bool }
+    Message { text: str }
+}
+
+pub struct VimState {
+    pub mode: VimMode
+    pub count: u64
+    pub pending: str
+    pub visual_anchor: u64
+    pub last_visual_anchor: u64
+    pub last_visual_head: u64
+    pub last_visual_mode: VimMode
+    pub command_line: str
+    pub command_range: Option<(u64, u64)>
+    pub command_was_visual: Option<VimMode>
+    pub last_change: str
+    pub last_typed: str
+    pub insert_typed: str
+    pub insert_history_mark: u64
+    pub block_insert_rows: u64
+    pub block_insert_col: u64
+    pub block_insert_active: bool
+    pub yank_kind: YankKind
+    pub yank_linewise: bool
+    pub yanked_to_clipboard: bool
+}
+
+pub fn VimState.new() -> VimState {
+    VimState {
+        mode: .Normal,
+        count: 0u64,
+        pending: "",
+        visual_anchor: 0u64,
+        last_visual_anchor: 0u64,
+        last_visual_head: 0u64,
+        last_visual_mode: .VisualChar,
+        command_line: "",
+        command_range: .None,
+        command_was_visual: .None,
+        last_change: "",
+        last_typed: "",
+        insert_typed: "",
+        insert_history_mark: 0u64,
+        block_insert_rows: 0u64,
+        block_insert_col: 0u64,
+        block_insert_active: false,
+        yank_kind: .Char,
+        yank_linewise: false,
+        yanked_to_clipboard: false,
+    }
+}
+
+/// Reset Vim state back to clean Normal mode (used when toggling Source -> Preview).
+pub fn VimState.reset_to_normal(mut v: VimState) {
+    v.mode = .Normal
+    v.count = 0u64
+    v.pending = ""
+    v.command_line = ""
+    v.command_range = .None
+    v.command_was_visual = .None
+    v.block_insert_active = false
+    v.insert_typed = ""
+}
+
+/// Toolbar label matching `mdeditor-rs`: mode name or inline `:{cmd}▏` / `:'<,'>{cmd}▏`.
+pub fn VimState.toolbar_label(v: VimState) -> str {
+    if v.mode is .Command {
+        let prefix = if v.command_range.is_some() { ":'<,'>" } else { ":" }
+        return "${prefix}${v.command_line}\u{258f}"
+    }
+    v.mode.label()
+}
+
+/// Record a typed character during Vim Insert mode (for `.` repeat and Visual Block `c`).
+pub fn VimState.record_insert_text(mut v: VimState, text: str) {
+    if v.mode is .Insert | .Replace {
+        v.insert_typed.push(text)
+    }
+}
+
+pub fn VimState.record_insert_backspace(mut v: VimState) {
+    if v.mode is .Insert | .Replace && !v.insert_typed.is_empty() {
+        let prev = std.text.char_start_before(v.insert_typed, v.insert_typed.len())
+        v.insert_typed = v.insert_typed[0u64..prev].clone()
+    }
+}
+
+priv fn take_count(mut v: VimState) -> (u64, bool) {
+    let had = v.count > 0u64
+    let n = if had { v.count } else { 1u64 }
+    v.count = 0u64
+    (n, had)
+}
+
+/// Last valid character start on `line` in Normal mode (or `line_start` if line is empty).
+pub fn vim_line_last_char(buf: Buffer, line: u64) -> u64 {
+    let ls = buf.line_start(line)
+    let le = buf.line_end(line)
+    if le <= ls { ls } else { buf.prev_char(le) }
+}
+
+/// Clamp caret to valid Normal-mode position (never past the last character on a non-empty line).
+pub fn vim_clamp_normal(buf: Buffer, pos: u64) -> u64 {
+    let c = buf.clamp_boundary(pos)
+    let ln = buf.line_at_offset(c)
+    let last = vim_line_last_char(buf, ln)
+    if c > last { last } else { c }
+}
+
+/// Character column (0-based Unicode scalar index) of byte offset `pos` on its line.
+priv fn char_col_at(buf: Buffer, pos: u64) -> u64 {
+    let ln = buf.line_at_offset(pos)
+    let ls = buf.line_start(ln)
+    let p = buf.clamp_boundary(pos)
+    let col: u64 = 0u64
+    let i = ls
+    while i < p {
+        i = buf.next_char(i)
+        col = col + 1u64
+    }
+    col
+}
+
+/// Byte offset on `line` at 0-based character column `col` (clamped to `line_end`).
+priv fn offset_at_char_col(buf: Buffer, line: u64, col: u64) -> u64 {
+    let ls = buf.line_start(line)
+    let le = buf.line_end(line)
+    let i = ls
+    let c: u64 = 0u64
+    while c < col && i < le {
+        i = buf.next_char(i)
+        c = c + 1u64
+    }
+    i
+}
+
+/// Compute exact highlighted byte ranges for the current Visual selection (Char, Line, or per-row Block!).
+pub fn vim_visual_ranges(v: VimState, buf: Buffer, caret: u64) -> Vec<ByteRange> {
+    let out: Vec<ByteRange> = Vec.new<ByteRange>()
+    if !(v.mode is .VisualChar | .VisualLine | .VisualBlock) { return out }
+    let a = buf.clamp_boundary(v.visual_anchor)
+    let h = buf.clamp_boundary(caret)
+    let lo = if a <= h { a } else { h }
+    let hi = if a <= h { h } else { a }
+    match v.mode {
+        .VisualChar => {
+            let le = buf.line_end(buf.line_at_offset(hi))
+            let end = if hi < le { buf.next_char(hi) } else { hi }
+            if lo < end { out.push(ByteRange { start: lo, end }) }
+        }
+        .VisualLine => {
+            let l0 = buf.line_at_offset(lo)
+            let l1 = buf.line_at_offset(hi)
+            let st = buf.line_start(l0)
+            let en = buf.line_end(l1)
+            out.push(ByteRange { start: st, end: en })
+        }
+        .VisualBlock => {
+            let l0 = buf.line_at_offset(lo)
+            let l1 = buf.line_at_offset(hi)
+            let ca = char_col_at(buf, a)
+            let ch = char_col_at(buf, h)
+            let c0 = if ca <= ch { ca } else { ch }
+            let c1 = if ca <= ch { ch } else { ca }
+            for ln in l0..=l1 {
+                let rs = offset_at_char_col(buf, ln, c0)
+                let re = offset_at_char_col(buf, ln, c1 + 1u64)
+                if rs < re { out.push(ByteRange { start: rs, end: re }) }
+            }
+        }
+        _ => (),
+    }
+    out
+}
+
+priv fn is_word_cp(cp: u32) -> bool {
+    if cp == 95u32 { return true }
+    if cp >= 48u32 && cp <= 57u32 { return true }
+    if cp >= 65u32 && cp <= 90u32 { return true }
+    if cp >= 97u32 && cp <= 122u32 { return true }
+    if cp >= 0xC0u32 && cp <= 0x024Fu32 && cp != 0xD7u32 && cp != 0xF7u32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x1FFFu32 { return true }
+    if cp >= 0x3040u32 && cp <= 0x9FFFu32 { return true }
+    false
+}
+
+priv fn is_vim_ws_cp(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 0xA0u32
+}
+
+priv fn char_class_at(buf: Buffer, pos: u64) -> u8 {
+    let cp = std.text.decode_char(buf.text, pos).c + 0u32
+    if is_vim_ws_cp(cp) { 0u8 } else if is_word_cp(cp) { 1u8 } else { 2u8 }
+}
+
+pub fn vim_move_word_fwd(buf: Buffer, pos: u64, big: bool) -> u64 {
+    let n = buf.text.len()
+    let i = buf.clamp_boundary(pos)
+    if i >= n { return n }
+    if big {
+        while i < n && char_class_at(buf, i) != 0u8 { i = buf.next_char(i) }
+        while i < n && char_class_at(buf, i) == 0u8 { i = buf.next_char(i) }
+    } else {
+        let cls = char_class_at(buf, i)
+        while i < n && char_class_at(buf, i) == cls { i = buf.next_char(i) }
+        while i < n && char_class_at(buf, i) == 0u8 { i = buf.next_char(i) }
+    }
+    i
+}
+
+/// End of word for `cw` (does NOT consume trailing spaces after a word, matching `mdeditor-rs`).
+priv fn vim_cw_end(buf: Buffer, pos: u64) -> u64 {
+    let ln = buf.line_at_offset(pos)
+    let le = buf.line_end(ln)
+    let i = buf.clamp_boundary(pos)
+    if i >= le { return le }
+    let cls = char_class_at(buf, i)
+    if cls == 0u8 {
+        while i < le && char_class_at(buf, i) == 0u8 { i = buf.next_char(i) }
+        return i
+    }
+    while i < le && char_class_at(buf, i) == cls { i = buf.next_char(i) }
+    i
+}
+
+pub fn vim_move_word_back(buf: Buffer, pos: u64, big: bool) -> u64 {
+    let i = buf.clamp_boundary(pos)
+    if i == 0u64 { return 0u64 }
+    i = buf.prev_char(i)
+    while i > 0u64 && char_class_at(buf, i) == 0u8 { i = buf.prev_char(i) }
+    if big {
+        while i > 0u64 && char_class_at(buf, buf.prev_char(i)) != 0u8 { i = buf.prev_char(i) }
+    } else {
+        let cls = char_class_at(buf, i)
+        while i > 0u64 && char_class_at(buf, buf.prev_char(i)) == cls { i = buf.prev_char(i) }
+    }
+    i
+}
+
+pub fn vim_move_word_end(buf: Buffer, pos: u64, big: bool) -> u64 {
+    let n = buf.text.len()
+    let i = buf.clamp_boundary(pos)
+    if i >= n { return if n > 0u64 { buf.prev_char(n) } else { 0u64 } }
+    let next = buf.next_char(i)
+    if next >= n { return i }
+    i = next
+    while i < n && char_class_at(buf, i) == 0u8 { i = buf.next_char(i) }
+    if i >= n { return if n > 0u64 { buf.prev_char(n) } else { 0u64 } }
+    if big {
+        while buf.next_char(i) < n && char_class_at(buf, buf.next_char(i)) != 0u8 { i = buf.next_char(i) }
+    } else {
+        let cls = char_class_at(buf, i)
+        while buf.next_char(i) < n && char_class_at(buf, buf.next_char(i)) == cls { i = buf.next_char(i) }
+    }
+    i
+}
+
+pub fn vim_matching_bracket(buf: Buffer, pos: u64) -> u64 {
+    let b: [u8] = buf.text
+    let n = b.len()
+    if pos >= n { return pos }
+    let ln = buf.line_at_offset(pos)
+    let lend = buf.line_end(ln)
+    let i = pos
+    while i < lend && b[i] != '(' && b[i] != ')' && b[i] != '[' && b[i] != ']' && b[i] != '{' && b[i] != '}' {
+        i = i + 1u64
+    }
+    if i >= lend { return pos }
+    let ch = b[i]
+    let (match_ch, fwd): (u8, bool) = match ch {
+        '(' => (')', true),
+        '[' => (']', true),
+        '{' => ('}', true),
+        ')' => ('(', false),
+        ']' => ('[', false),
+        _ => ('{', false),
+    }
+    let depth: u64 = 1u64
+    if fwd {
+        let j = i + 1u64
+        while j < n {
+            if b[j] == ch { depth = depth + 1u64 }
+            else if b[j] == match_ch {
+                depth = depth - 1u64
+                if depth == 0u64 { return j }
+            }
+            j = j + 1u64
+        }
+    } else {
+        let j = i
+        while j > 0u64 {
+            j = j - 1u64
+            if b[j] == ch { depth = depth + 1u64 }
+            else if b[j] == match_ch {
+                depth = depth - 1u64
+                if depth == 0u64 { return j }
+            }
+        }
+    }
+    pos
+}
+
+pub fn vim_move_paragraph(buf: Buffer, pos: u64, forward: bool) -> u64 {
+    let ln = buf.line_at_offset(pos)
+    let total = buf.line_count()
+    if forward {
+        let l = ln
+        while l + 1u64 < total && buf.line_text(l).trim().is_empty() { l = l + 1u64 }
+        while l + 1u64 < total && !buf.line_text(l).trim().is_empty() { l = l + 1u64 }
+        buf.line_start(l)
+    } else {
+        let l = ln
+        while l > 0u64 && buf.line_text(l).trim().is_empty() { l = l - 1u64 }
+        while l > 0u64 && !buf.line_text(l).trim().is_empty() { l = l - 1u64 }
+        buf.line_start(l)
+    }
+}
+
+priv fn move_vertical(buf: Buffer, pos: u64, delta: i64, clamp_normal: bool) -> u64 {
+    let ln = buf.line_at_offset(pos)
+    let col = char_col_at(buf, pos)
+    let total = buf.line_count()
+    let target: u64 = if delta < 0i64 {
+        let d = (-delta).to_u64()
+        if d > ln { 0u64 } else { ln - d }
+    } else {
+        let t = ln + delta.to_u64()
+        if t >= total { total - 1u64 } else { t }
+    }
+    let off = offset_at_char_col(buf, target, col)
+    if clamp_normal { vim_clamp_normal(buf, off) } else { off }
+}
+
+priv fn first_nonblank(buf: Buffer, line: u64) -> u64 {
+    let s = buf.line_start(line)
+    let e = buf.line_end(line)
+    let b: [u8] = buf.text
+    let i = s
+    while i < e && (b[i] == ' ' || b[i] == '\t') { i = i + 1u64 }
+    if i >= e { vim_line_last_char(buf, line) } else { i }
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn cp_to_lower(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 { return cp + 32u32 }
+    if cp >= 0xC0u32 && cp <= 0xDEu32 && cp != 0xD7u32 { return cp + 32u32 }
+    cp
+}
+
+priv fn cp_to_upper(cp: u32) -> u32 {
+    if cp >= 97u32 && cp <= 122u32 { return cp - 32u32 }
+    if cp >= 0xE0u32 && cp <= 0xFEu32 && cp != 0xF7u32 { return cp - 32u32 }
+    cp
+}
+
+priv fn transform_case_str(s: str, mode: u8) -> str {
+    // mode: 0 = swap, 1 = lower, 2 = upper
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let cp = dec.c + 0u32
+        let ncp = if mode == 1u8 {
+            cp_to_lower(cp)
+        } else if mode == 2u8 {
+            cp_to_upper(cp)
+        } else {
+            let lo = cp_to_lower(cp)
+            if lo != cp { lo } else { cp_to_upper(cp) }
+        }
+        push_utf8_cp(mut out, ncp)
+        i = i + dec.len
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+priv fn delete_lines(mut buf: Buffer, first_ln: u64, last_ln: u64, mut yank: str, mut v: VimState, caret: u64) -> u64 {
+    let total = buf.line_count()
+    let l0 = if first_ln < total { first_ln } else { total - 1u64 }
+    let l1 = if last_ln < total { last_ln } else { total - 1u64 }
+    let start = buf.line_start(l0)
+    let end = if l1 + 1u64 < total { buf.line_start(l1 + 1u64) } else { buf.text.len() }
+    let adj_start = if l1 + 1u64 == total && l0 > 0u64 && start > 0u64 {
+        let b: [u8] = buf.text
+        if start >= 2u64 && b[start - 2u64] == '\r' && b[start - 1u64] == '\n' { start - 2u64 } else { start - 1u64 }
+    } else { start }
+    yank = buf.text[start..end].clone()
+    if !yank.ends_with("\n") { yank.push("\n") }
+    v.yank_kind = .Line
+    v.yank_linewise = true
+    v.yanked_to_clipboard = true
+    let _ = buf.edit(adj_start, end, "", caret, false)
+    let target_ln = if l0 < buf.line_count() { l0 } else { buf.line_count() - 1u64 }
+    first_nonblank(buf, target_ln)
+}
+
+/// Apply Visual operator (`d`, `x`, `c`, `y`, `u`, `U`, `>`, `<`) respecting Char, Line, and Block!
+priv fn apply_visual_op(
+    mut v: VimState,
+    mut buf: Buffer,
+    mut caret: u64,
+    mut yank: str,
+    op: str,
+    vis_mode: VimMode,
+) -> VimAction {
+    let a = buf.clamp_boundary(v.visual_anchor)
+    let h = buf.clamp_boundary(caret)
+    let lo = if a <= h { a } else { h }
+    let hi = if a <= h { h } else { a }
+    let l0 = buf.line_at_offset(lo)
+    let l1 = buf.line_at_offset(hi)
+    let nl = buf.line_ending()
+
+    v.last_visual_anchor = a
+    v.last_visual_head = h
+    v.last_visual_mode = vis_mode
+
+    if op == ">" || op == "<" {
+        let outdent = op == "<"
+        let out = std.bytes.Bytes.new()
+        for ln in l0..=l1 {
+            if ln > l0 { out.push_str(nl) }
+            let lt = buf.line_text(ln)
+            if outdent {
+                let lb: [u8] = lt
+                let drop: u64 = 0u64
+                if lb.len() > 0u64 && lb[0u64] == '\t' { drop = 1u64 }
+                else { while drop < 4u64 && drop < lb.len() && lb[drop] == ' ' { drop = drop + 1u64 } }
+                out.push_bytes(lb[drop..lb.len()])
+            } else {
+                out.push_str("    ")
+                out.push_str(lt)
+            }
+        }
+        let st = buf.line_start(l0)
+        let en = buf.line_end(l1)
+        let _ = buf.edit(st, en, std.bytes.Bytes.into_str(move out) ?? "", caret, false)
+        v.last_visual_mode = .VisualLine
+        v.last_visual_anchor = buf.line_start(l0)
+        v.last_visual_head = buf.line_end(l1)
+        caret = first_nonblank(buf, l0)
+        v.mode = .Normal
+        return .Consumed
+    }
+
+    // Visual Block (`Ctrl+V`) column-wise operations!
+    if vis_mode is .VisualBlock {
+        let ca = char_col_at(buf, a)
+        let ch = char_col_at(buf, h)
+        let c0 = if ca <= ch { ca } else { ch }
+        let c1 = if ca <= ch { ch } else { ca }
+        if op == "y" {
+            let ybuf = std.bytes.Bytes.new()
+            for ln in l0..=l1 {
+                if ln > l0 { ybuf.push_byte('\n') }
+                let rs = offset_at_char_col(buf, ln, c0)
+                let re = offset_at_char_col(buf, ln, c1 + 1u64)
+                if rs < re { ybuf.push_str(buf.text[rs..re]) }
+            }
+            yank = std.bytes.Bytes.into_str(move ybuf) ?? ""
+            v.yank_kind = .Block
+            v.yank_linewise = false
+            v.yanked_to_clipboard = true
+            caret = offset_at_char_col(buf, l0, c0)
+            v.mode = .Normal
+            return .Consumed
+        }
+        if op == "d" || op == "x" || op == "c" || op == "u" || op == "U" {
+            let ybuf = std.bytes.Bytes.new()
+            let rebuilt = std.bytes.Bytes.new()
+            for ln in l0..=l1 {
+                if ln > l0 { rebuilt.push_str(nl); ybuf.push_byte('\n') }
+                let ls = buf.line_start(ln)
+                let le = buf.line_end(ln)
+                let rs = offset_at_char_col(buf, ln, c0)
+                let re = offset_at_char_col(buf, ln, c1 + 1u64)
+                let slice = if rs < re { buf.text[rs..re].clone() } else { "" }
+                ybuf.push_str(slice)
+                rebuilt.push_str(buf.text[ls..rs])
+                if op == "u" {
+                    rebuilt.push_str(transform_case_str(slice, 1u8))
+                } else if op == "U" {
+                    rebuilt.push_str(transform_case_str(slice, 2u8))
+                }
+                rebuilt.push_str(buf.text[re..le])
+            }
+            if op == "d" || op == "x" || op == "c" {
+                yank = std.bytes.Bytes.into_str(move ybuf) ?? ""
+                v.yank_kind = .Block
+                v.yank_linewise = false
+                v.yanked_to_clipboard = true
+            }
+            let st = buf.line_start(l0)
+            let en = buf.line_end(l1)
+            let _ = buf.edit(st, en, std.bytes.Bytes.into_str(move rebuilt) ?? "", caret, false)
+            caret = offset_at_char_col(buf, l0, c0)
+            if op == "c" {
+                v.insert_history_mark = buf.undo_stack.len() - 1u64
+                v.insert_typed = ""
+                v.block_insert_active = l1 > l0
+                v.block_insert_rows = l1 - l0
+                v.block_insert_col = c0
+                v.mode = .Insert
+            } else {
+                caret = vim_clamp_normal(buf, caret)
+                v.mode = .Normal
+            }
+            return .Consumed
+        }
+        return .Consumed
+    }
+
+    // Visual Line (`V`)
+    if vis_mode is .VisualLine {
+        if op == "y" {
+            let st = buf.line_start(l0)
+            let en = if l1 + 1u64 < buf.line_count() { buf.line_start(l1 + 1u64) } else { buf.text.len() }
+            yank = buf.text[st..en].clone()
+            if !yank.ends_with("\n") { yank.push("\n") }
+            v.yank_kind = .Line
+            v.yank_linewise = true
+            v.yanked_to_clipboard = true
+            caret = first_nonblank(buf, l0)
+            v.mode = .Normal
+            return .Consumed
+        }
+        if op == "c" {
+            // Preserve trailing newline on Visual Line `c` (`a\nb` + `G V c q esc` -> `a\nq`)!
+            let st = buf.line_start(l0)
+            let en = buf.line_end(l1)
+            yank = "${buf.text[st..en]}\n"
+            v.yank_kind = .Line
+            v.yank_linewise = true
+            v.yanked_to_clipboard = true
+            caret = buf.edit(st, en, "", caret, false)
+            v.insert_history_mark = buf.undo_stack.len() - 1u64
+            v.insert_typed = ""
+            v.mode = .Insert
+            return .Consumed
+        }
+        if op == "d" || op == "x" {
+            caret = delete_lines(mut buf, l0, l1, mut yank, mut v, caret)
+            v.mode = .Normal
+            return .Consumed
+        }
+        if op == "u" || op == "U" {
+            let st = buf.line_start(l0)
+            let en = buf.line_end(l1)
+            let rep = transform_case_str(buf.text[st..en].clone(), if op == "u" { 1u8 } else { 2u8 })
+            let _ = buf.edit(st, en, rep, caret, false)
+            caret = first_nonblank(buf, l0)
+            v.mode = .Normal
+            return .Consumed
+        }
+        return .Consumed
+    }
+
+    // Visual Char (`v`)
+    let hi_le = buf.line_end(buf.line_at_offset(hi))
+    let end = if hi < hi_le { buf.next_char(hi) } else { hi }
+    if op == "y" {
+        yank = buf.text[lo..end].clone()
+        v.yank_kind = .Char
+        v.yank_linewise = false
+        v.yanked_to_clipboard = true
+        caret = vim_clamp_normal(buf, lo)
+        v.mode = .Normal
+        return .Consumed
+    }
+    if op == "d" || op == "x" || op == "c" {
+        yank = buf.text[lo..end].clone()
+        v.yank_kind = .Char
+        v.yank_linewise = false
+        v.yanked_to_clipboard = true
+        caret = buf.edit(lo, end, "", caret, false)
+        if op == "c" {
+            v.insert_history_mark = buf.undo_stack.len() - 1u64
+            v.insert_typed = ""
+            v.mode = .Insert
+        } else {
+            caret = vim_clamp_normal(buf, caret)
+            v.mode = .Normal
+        }
+        return .Consumed
+    }
+    if op == "u" || op == "U" {
+        let rep = transform_case_str(buf.text[lo..end].clone(), if op == "u" { 1u8 } else { 2u8 })
+        let _ = buf.edit(lo, end, rep, caret, false)
+        caret = vim_clamp_normal(buf, lo)
+        v.mode = .Normal
+        return .Consumed
+    }
+    .Consumed
+}
+
+priv fn str_char_count(s: str) -> u64 {
+    let c: u64 = 0u64
+    for _ in s.chars() { c = c + 1u64 }
+    c
+}
+
+/// Finish Visual Block `c` on Escape: replicate `v.insert_typed` on the remaining rows at `col` in 1 undo step!
+priv fn finish_block_insert(mut v: VimState, mut buf: Buffer, caret: u64) {
+    if !v.block_insert_active { return }
+    v.block_insert_active = false
+    if v.insert_typed.is_empty() || v.block_insert_rows == 0u64 { return }
+    let base_ln = buf.line_at_offset(caret)
+    let col = v.block_insert_col
+    let end_ln = base_ln + v.block_insert_rows
+    if end_ln >= buf.line_count() { end_ln = buf.line_count() - 1u64 }
+    if end_ln <= base_ln { return }
+    let nl = buf.line_ending()
+    let rebuilt = std.bytes.Bytes.new()
+    for ln in (base_ln + 1u64)..=end_ln {
+        if ln > base_ln + 1u64 { rebuilt.push_str(nl) }
+        let ls = buf.line_start(ln)
+        let le = buf.line_end(ln)
+        let lt = buf.text[ls..le].clone()
+        let cur_len = str_char_count(lt)
+        if cur_len < col {
+            rebuilt.push_str(lt)
+            for _ in cur_len..col { rebuilt.push_byte(' ') }
+            rebuilt.push_str(v.insert_typed)
+        } else {
+            let at = offset_at_char_col(buf, ln, col)
+            rebuilt.push_str(buf.text[ls..at])
+            rebuilt.push_str(v.insert_typed)
+            rebuilt.push_str(buf.text[at..le])
+        }
+    }
+    let st = buf.line_start(base_ln + 1u64)
+    let en = buf.line_end(end_ln)
+    let _ = buf.edit(st, en, std.bytes.Bytes.into_str(move rebuilt) ?? "", caret, false)
+}
+
+/// Execute an Ex command typed after `:`.
+pub fn vim_exec_command(
+    mut v: VimState,
+    mut buf: Buffer,
+    mut caret: u64,
+    mut yank: str,
+) -> VimAction {
+    let cmd = v.command_line.trim()
+    let range = v.command_range
+    let was_vis = v.command_was_visual
+    v.command_line = ""
+    v.command_range = .None
+    v.command_was_visual = .None
+    v.mode = .Normal
+
+    if cmd.is_empty() { return .Consumed }
+    if cmd == "w" || cmd == "write" { return .Save }
+    if cmd == "q" || cmd == "quit" { return .Quit { force: false } }
+    if cmd == "q!" || cmd == "quit!" { return .Quit { force: true } }
+    if cmd == "wq" || cmd == "x" { return .SaveQuit }
+
+    let parsed_num: Option<u64> = try { .Some(std.num.parse_u64(cmd)?) } catch { _ => .None }
+    if parsed_num is .Some(n) {
+        let ln = if n == 0u64 { 0u64 } else if n - 1u64 < buf.line_count() { n - 1u64 } else { buf.line_count() - 1u64 }
+        caret = first_nonblank(buf, ln)
+        return .GotoLine { line: ln }
+    }
+
+    let nl = buf.line_ending()
+    let (r0, r1) = if range is .Some(pair) { pair } else { (0u64, if buf.line_count() > 0u64 { buf.line_count() - 1u64 } else { 0u64 }) }
+
+    if cmd == "sort" {
+        let lines: Vec<str> = Vec.new<str>()
+        for ln in r0..=r1 { lines.push(buf.line_text(ln)) }
+        lines.sort()
+        let joined = std.text.join(lines, nl)
+        let st = buf.line_start(r0)
+        let en = buf.line_end(r1)
+        let _ = buf.edit(st, en, joined, caret, false)
+        caret = buf.line_start(r0)
+        return .Consumed
+    }
+
+    // Visual range commands `d`, `y`, `>`, `<` delegate to `apply_visual_op` (so Visual Block works!)
+    if cmd == "d" || cmd == "y" || cmd == ">" || cmd == "<" {
+        if was_vis is .Some(vm) {
+            return apply_visual_op(mut v, mut buf, mut caret, mut yank, cmd, vm)
+        }
+        return .Message { text: "Unknown command: :${cmd}" }
+    }
+
+    let sub_cmd = if cmd.starts_with("%s/") { cmd[1u64..cmd.len()].clone() } else { cmd.clone() }
+    if sub_cmd.starts_with("s/") {
+        let tail = sub_cmd[2u64..sub_cmd.len()].clone()
+        let parts = tail.split("/")
+        if parts.len() >= 2u64 {
+            let old = parts[0u64].clone()
+            if old.is_empty() { return .Message { text: "Empty search pattern" } }
+            let rep = parts[1u64].clone()
+            let global = parts.len() >= 3u64 && parts[2u64].contains("g")
+            let s0 = if cmd.starts_with("%") || range.is_some() { r0 } else { buf.line_at_offset(caret) }
+            let s1 = if cmd.starts_with("%") || range.is_some() { r1 } else { s0 }
+            let out = std.bytes.Bytes.new()
+            for ln in s0..=s1 {
+                if ln > s0 { out.push_str(nl) }
+                let lt = buf.line_text(ln)
+                if global {
+                    out.push_str(lt.replace(old, rep))
+                } else {
+                    let found: Option<u64> = try { .Some(lt.find(old)?) } catch { _ => .None }
+                    if found is .Some(idx) {
+                        out.push_str(lt[0u64..idx])
+                        out.push_str(rep)
+                        out.push_str(lt[idx + old.len()..lt.len()])
+                    } else {
+                        out.push_str(lt)
+                    }
+                }
+            }
+            let st = buf.line_start(s0)
+            let en = buf.line_end(s1)
+            let _ = buf.edit(st, en, std.bytes.Bytes.into_str(move out) ?? "", caret, false)
+            caret = st
+            return .Consumed
+        }
+    }
+
+    .Message { text: "Unknown command: :${cmd}" }
+}
+
+priv fn paste_yank(mut v: VimState, mut buf: Buffer, mut caret: u64, yank: str, after_cursor: bool) {
+    if yank.is_empty() { return }
+    let nl = buf.line_ending()
+    match v.yank_kind {
+        .Line => {
+            let ln = buf.line_at_offset(caret)
+            let clean = if yank.ends_with("\r\n") { yank[0u64..yank.len() - 2u64].clone() }
+                else if yank.ends_with("\n") { yank[0u64..yank.len() - 1u64].clone() }
+                else { yank.clone() }
+            if after_cursor {
+                let le = buf.line_end(ln)
+                let _ = buf.edit(le, le, "${nl}${clean}", caret, false)
+                caret = first_nonblank(buf, ln + 1u64)
+            } else {
+                let ls = buf.line_start(ln)
+                let _ = buf.edit(ls, ls, "${clean}${nl}", caret, false)
+                caret = first_nonblank(buf, ln)
+            }
+        }
+        .Block => {
+            let blines = yank.lines()
+            if blines.is_empty() { return }
+            let start_ln = buf.line_at_offset(caret)
+            let col = char_col_at(buf, caret) + (if after_cursor && caret < buf.line_end(start_ln) { 1u64 } else { 0u64 })
+            let end_ln = start_ln + blines.len() - 1u64
+            let extra_nl = if end_ln >= buf.line_count() { (end_ln + 1u64) - buf.line_count() } else { 0u64 }
+            let exist_end = if end_ln < buf.line_count() { end_ln } else { buf.line_count() - 1u64 }
+            let out = std.bytes.Bytes.new()
+            for bi in 0u64..blines.len() {
+                if bi > 0u64 { out.push_str(nl) }
+                let ln = start_ln + bi
+                if ln <= exist_end {
+                    let ls = buf.line_start(ln)
+                    let le = buf.line_end(ln)
+                    let lt = buf.text[ls..le].clone()
+                    let cur_len = str_char_count(lt)
+                    if cur_len < col {
+                        out.push_str(lt)
+                        for _ in cur_len..col { out.push_byte(' ') }
+                        out.push_str(blines[bi])
+                    } else {
+                        let at = offset_at_char_col(buf, ln, col)
+                        out.push_str(buf.text[ls..at])
+                        out.push_str(blines[bi])
+                        out.push_str(buf.text[at..le])
+                    }
+                } else {
+                    for _ in 0u64..col { out.push_byte(' ') }
+                    out.push_str(blines[bi])
+                }
+            }
+            let _ = extra_nl
+            let st = buf.line_start(start_ln)
+            let en = buf.line_end(exist_end)
+            let _ = buf.edit(st, en, std.bytes.Bytes.into_str(move out) ?? "", caret, false)
+            caret = offset_at_char_col(buf, start_ln, col)
+        }
+        .Char => {
+            let le = buf.line_end(buf.line_at_offset(caret))
+            let at = if after_cursor && caret < le { buf.next_char(caret) } else { caret }
+            let after = buf.edit(at, at, yank, caret, false)
+            caret = vim_clamp_normal(buf, if after > at { buf.prev_char(after) } else { at })
+        }
+    }
+}
+
+priv fn enter_insert(mut v: VimState, buf: Buffer, change_tag: str) {
+    v.insert_history_mark = buf.undo_stack.len()
+    v.insert_typed = ""
+    v.last_change = change_tag.clone()
+    v.block_insert_active = false
+    v.mode = .Insert
+}
+
+/// Handle a key press when Vim mode is enabled (exact `mdeditor-rs` parity).
+pub fn vim_handle_key(
+    mut v: VimState,
+    mut buf: Buffer,
+    mut caret: u64,
+    mut yank: str,
+    key: str,
+    text: str,
+    ctrl: bool,
+) -> VimAction {
+    v.yanked_to_clipboard = false
+
+    // Esc or Ctrl+[: returns `.None` if ALREADY in clean Normal mode so caller can exit Live Preview!
+    if key == "Escape" || (ctrl && key == "[") {
+        let was_clean_normal = (v.mode is .Normal) && v.count == 0u64 && v.pending.is_empty()
+        if was_clean_normal {
+            return .None
+        }
+        if v.mode is .VisualChar | .VisualLine | .VisualBlock {
+            v.last_visual_anchor = v.visual_anchor
+            v.last_visual_head = caret
+            v.last_visual_mode = v.mode
+        } else if v.mode is .Insert | .Replace {
+            if v.block_insert_active {
+                finish_block_insert(mut v, mut buf, caret)
+            }
+            v.last_typed = v.insert_typed.clone()
+            v.insert_typed = ""
+            buf.join_typing(v.insert_history_mark)
+            let ls = buf.line_start(buf.line_at_offset(caret))
+            if caret > ls { caret = buf.prev_char(caret) }
+            caret = vim_clamp_normal(buf, caret)
+        }
+        buf.seal_undo()
+        v.mode = .Normal
+        v.count = 0u64
+        v.pending = ""
+        v.command_line = ""
+        v.command_range = .None
+        v.command_was_visual = .None
+        return .Consumed
+    }
+
+    if v.mode is .Command {
+        if key == "Return" {
+            return vim_exec_command(mut v, mut buf, mut caret, mut yank)
+        }
+        if key == "Backspace" {
+            if v.command_line.is_empty() {
+                v.mode = .Normal
+                v.command_range = .None
+                v.command_was_visual = .None
+            } else {
+                let prev = std.text.char_start_before(v.command_line, v.command_line.len())
+                v.command_line = v.command_line[0u64..prev].clone()
+            }
+            return .Consumed
+        }
+        if !text.is_empty() && !ctrl {
+            v.command_line.push(text)
+            return .Consumed
+        }
+        return .Consumed
+    }
+
+    if v.mode is .Insert {
+        return .None
+    }
+
+    if v.mode is .Replace {
+        if !text.is_empty() && !ctrl && key != "Return" && key != "Backspace" {
+            let ln = buf.line_at_offset(caret)
+            let lend = buf.line_end(ln)
+            let end = if caret < lend { buf.next_char(caret) } else { caret }
+            caret = buf.edit(caret, end, text, caret, true)
+            v.insert_typed.push(text)
+            return .Consumed
+        }
+        return .None
+    }
+
+    // Ctrl page/undo/visual-block shortcuts in Normal & Visual
+    if ctrl {
+        if key == "d" { return .PageMove { pages: 1i64, half: true } }
+        if key == "u" { return .PageMove { pages: -1i64, half: true } }
+        if key == "f" || key == "j" { return .PageMove { pages: 1i64, half: false } }
+        if key == "b" || key == "k" { return .PageMove { pages: -1i64, half: false } }
+        if key == "r" {
+            if buf.redo() is .Some(c) { caret = vim_clamp_normal(buf, c) }
+            return .Consumed
+        }
+        if key == "v" {
+            if v.mode is .VisualBlock {
+                v.mode = .Normal
+            } else {
+                if !(v.mode is .VisualChar | .VisualLine) { v.visual_anchor = caret }
+                v.mode = .VisualBlock
+            }
+            v.pending = ""
+            v.count = 0u64
+            return .Consumed
+        }
+        return .None
+    }
+
+    let ch = if !text.is_empty() { text } else { key }
+
+    // Pending `r` (replace single character)
+    if v.pending == "r" {
+        v.pending = ""
+        let le = buf.line_end(buf.line_at_offset(caret))
+        if !text.is_empty() && caret < le {
+            let next = buf.next_char(caret)
+            let _ = buf.edit(caret, next, text, caret, false)
+            v.last_change = "r"
+            v.last_typed = text.clone()
+        }
+        return .Consumed
+    }
+
+    // Numeric count prefix (not '0' at start)
+    if ch.len() == 1u64 {
+        let b: [u8] = ch
+        let c0 = b[0u64]
+        if (c0 >= '1' && c0 <= '9') || (c0 == '0' && v.count > 0u64) {
+            let d = (c0 - '0').to_u64()
+            if v.count < 100000u64 { v.count = v.count * 10u64 + d }
+            return .Consumed
+        }
+    }
+
+    // Visual mode operators & visual mode switching (`v` <-> `V` <-> `Ctrl+V`)
+    if v.mode is .VisualChar | .VisualLine | .VisualBlock {
+        let vm = v.mode
+        let lo = if v.visual_anchor <= caret { v.visual_anchor } else { caret }
+        let hi = if v.visual_anchor <= caret { caret } else { v.visual_anchor }
+        let l0 = buf.line_at_offset(lo)
+        let l1 = buf.line_at_offset(hi)
+
+        if ch == ":" {
+            v.command_range = .Some((l0, l1))
+            v.command_was_visual = .Some(vm)
+            v.command_line = ""
+            v.mode = .Command
+            return .Consumed
+        }
+        if ch == "d" || ch == "x" || ch == "c" || ch == "y" || ch == ">" || ch == "<" || ch == "u" || ch == "U" {
+            return apply_visual_op(mut v, mut buf, mut caret, mut yank, ch, vm)
+        }
+        if ch == "v" {
+            v.mode = if vm is .VisualChar { .Normal } else { .VisualChar }
+            return .Consumed
+        }
+        if ch == "V" {
+            v.mode = if vm is .VisualLine { .Normal } else { .VisualLine }
+            return .Consumed
+        }
+    }
+
+    // Pending two-key sequences: `gg`, `gv`, `dd`, `dw`, `d$`, `yy`, `yw`, `y$`, `cc`, `cw`, `c$`
+    if !v.pending.is_empty() {
+        let p = v.pending.clone()
+        v.pending = ""
+        let (cnt, _) = take_count(mut v)
+        if p == "g" {
+            if ch == "g" {
+                let ln = if cnt <= 1u64 { 0u64 } else if cnt - 1u64 < buf.line_count() { cnt - 1u64 } else { buf.line_count() - 1u64 }
+                caret = first_nonblank(buf, ln)
+                return .Consumed
+            }
+            if ch == "v" {
+                v.mode = v.last_visual_mode
+                v.visual_anchor = buf.clamp_boundary(v.last_visual_anchor)
+                caret = buf.clamp_boundary(v.last_visual_head)
+                return .Consumed
+            }
+            return .Consumed
+        }
+        if p == "d" {
+            if ch == "d" {
+                let ln = buf.line_at_offset(caret)
+                caret = delete_lines(mut buf, ln, ln + cnt - 1u64, mut yank, mut v, caret)
+                v.last_change = "dd"
+                return .Consumed
+            }
+            if ch == "w" {
+                let le = buf.line_end(buf.line_at_offset(caret))
+                let dest = caret
+                for _ in 0u64..cnt { dest = vim_move_word_fwd(buf, dest, false) }
+                if dest > le { dest = le }
+                yank = buf.text[caret..dest].clone()
+                v.yank_kind = .Char
+                v.yank_linewise = false
+                v.yanked_to_clipboard = true
+                caret = vim_clamp_normal(buf, buf.edit(caret, dest, "", caret, false))
+                v.last_change = "dw"
+                return .Consumed
+            }
+            if ch == "$" {
+                let lend = buf.line_end(buf.line_at_offset(caret))
+                yank = buf.text[caret..lend].clone()
+                v.yank_kind = .Char
+                v.yank_linewise = false
+                v.yanked_to_clipboard = true
+                caret = vim_clamp_normal(buf, buf.edit(caret, lend, "", caret, false))
+                v.last_change = "D"
+                return .Consumed
+            }
+            return .Consumed
+        }
+        if p == "y" {
+            if ch == "y" {
+                let l0 = buf.line_at_offset(caret)
+                let l1 = if l0 + cnt - 1u64 < buf.line_count() { l0 + cnt - 1u64 } else { buf.line_count() - 1u64 }
+                let st = buf.line_start(l0)
+                let en = if l1 + 1u64 < buf.line_count() { buf.line_start(l1 + 1u64) } else { buf.text.len() }
+                yank = buf.text[st..en].clone()
+                if !yank.ends_with("\n") { yank.push("\n") }
+                v.yank_kind = .Line
+                v.yank_linewise = true
+                v.yanked_to_clipboard = true
+                return .Consumed
+            }
+            if ch == "w" {
+                let le = buf.line_end(buf.line_at_offset(caret))
+                let dest = caret
+                for _ in 0u64..cnt { dest = vim_move_word_fwd(buf, dest, false) }
+                if dest > le { dest = le }
+                yank = buf.text[caret..dest].clone()
+                v.yank_kind = .Char
+                v.yank_linewise = false
+                v.yanked_to_clipboard = true
+                return .Consumed
+            }
+            if ch == "$" {
+                let le = buf.line_end(buf.line_at_offset(caret))
+                yank = buf.text[caret..le].clone()
+                v.yank_kind = .Char
+                v.yank_linewise = false
+                v.yanked_to_clipboard = true
+                return .Consumed
+            }
+            return .Consumed
+        }
+        if p == "c" {
+            if ch == "c" {
+                let ln = buf.line_at_offset(caret)
+                let st = buf.line_start(ln)
+                let en = buf.line_end(ln)
+                yank = "${buf.text[st..en]}\n"
+                v.yank_kind = .Line
+                v.yank_linewise = true
+                v.yanked_to_clipboard = true
+                v.insert_history_mark = buf.undo_stack.len()
+                caret = buf.edit(st, en, "", caret, false)
+                v.insert_typed = ""
+                v.last_change = "cc"
+                v.mode = .Insert
+                return .Consumed
+            }
+            if ch == "w" {
+                let dest = vim_cw_end(buf, caret)
+                yank = buf.text[caret..dest].clone()
+                v.yank_kind = .Char
+                v.yank_linewise = false
+                v.yanked_to_clipboard = true
+                v.insert_history_mark = buf.undo_stack.len()
+                caret = buf.edit(caret, dest, "", caret, false)
+                v.insert_typed = ""
+                v.last_change = "cw"
+                v.mode = .Insert
+                return .Consumed
+            }
+            if ch == "$" {
+                let le = buf.line_end(buf.line_at_offset(caret))
+                yank = buf.text[caret..le].clone()
+                v.yank_kind = .Char
+                v.yank_linewise = false
+                v.yanked_to_clipboard = true
+                v.insert_history_mark = buf.undo_stack.len()
+                caret = buf.edit(caret, le, "", caret, false)
+                v.insert_typed = ""
+                v.last_change = "C"
+                v.mode = .Insert
+                return .Consumed
+            }
+            return .Consumed
+        }
+    }
+
+    // Navigation (works in Normal & Visual)
+    let (cnt, had_cnt) = take_count(mut v)
+    let is_norm = v.mode is .Normal
+    match ch {
+        "h" | "Left" => {
+            for _ in 0u64..cnt {
+                let ls = buf.line_start(buf.line_at_offset(caret))
+                if caret > ls { caret = buf.prev_char(caret) }
+            }
+            return .Consumed
+        }
+        "l" | "Right" => {
+            for _ in 0u64..cnt {
+                let ln = buf.line_at_offset(caret)
+                let lim = if is_norm { vim_line_last_char(buf, ln) } else { buf.line_end(ln) }
+                if caret < lim { caret = buf.next_char(caret) }
+            }
+            return .Consumed
+        }
+        "j" | "Down" => { caret = move_vertical(buf, caret, cnt.to_i64(), is_norm); return .Consumed }
+        "k" | "Up" => { caret = move_vertical(buf, caret, -(cnt.to_i64()), is_norm); return .Consumed }
+        "w" => {
+            for _ in 0u64..cnt { caret = vim_move_word_fwd(buf, caret, false) }
+            if is_norm { caret = vim_clamp_normal(buf, caret) }
+            return .Consumed
+        }
+        "W" => {
+            for _ in 0u64..cnt { caret = vim_move_word_fwd(buf, caret, true) }
+            if is_norm { caret = vim_clamp_normal(buf, caret) }
+            return .Consumed
+        }
+        "b" => { for _ in 0u64..cnt { caret = vim_move_word_back(buf, caret, false) }; return .Consumed }
+        "B" => { for _ in 0u64..cnt { caret = vim_move_word_back(buf, caret, true) }; return .Consumed }
+        "e" => { for _ in 0u64..cnt { caret = vim_move_word_end(buf, caret, false) }; return .Consumed }
+        "E" => { for _ in 0u64..cnt { caret = vim_move_word_end(buf, caret, true) }; return .Consumed }
+        "0" | "Home" => { caret = buf.line_start(buf.line_at_offset(caret)); return .Consumed }
+        "^" => { caret = first_nonblank(buf, buf.line_at_offset(caret)); return .Consumed }
+        "$" | "End" => {
+            let ln = buf.line_at_offset(caret)
+            caret = if is_norm { vim_line_last_char(buf, ln) } else { buf.line_end(ln) }
+            return .Consumed
+        }
+        "G" => {
+            let target = if !had_cnt {
+                if buf.line_count() > 0u64 { buf.line_count() - 1u64 } else { 0u64 }
+            } else if cnt <= 1u64 {
+                0u64
+            } else if cnt - 1u64 < buf.line_count() {
+                cnt - 1u64
+            } else {
+                buf.line_count() - 1u64
+            }
+            caret = first_nonblank(buf, target)
+            return .Consumed
+        }
+        "%" => { caret = vim_matching_bracket(buf, caret); return .Consumed }
+        "{" => { for _ in 0u64..cnt { caret = vim_move_paragraph(buf, caret, false) }; return .Consumed }
+        "}" => { for _ in 0u64..cnt { caret = vim_move_paragraph(buf, caret, true) }; return .Consumed }
+        "g" => { v.pending = "g"; v.count = if had_cnt { cnt } else { 0u64 }; return .Consumed }
+        _ => (),
+    }
+
+    if !(v.mode is .Normal) { return .Consumed }
+
+    let nl = buf.line_ending()
+    match ch {
+        ":" => { v.mode = .Command; v.command_line = ""; v.command_range = .None; v.command_was_visual = .None; .Consumed }
+        "v" => { v.mode = .VisualChar; v.visual_anchor = caret; .Consumed }
+        "V" => { v.mode = .VisualLine; v.visual_anchor = caret; .Consumed }
+        "i" => { enter_insert(mut v, buf, "i"); .Consumed }
+        "I" => { caret = first_nonblank(buf, buf.line_at_offset(caret)); enter_insert(mut v, buf, "I"); .Consumed }
+        "a" => {
+            let le = buf.line_end(buf.line_at_offset(caret))
+            if caret < le { caret = buf.next_char(caret) }
+            enter_insert(mut v, buf, "a")
+            .Consumed
+        }
+        "A" => { caret = buf.line_end(buf.line_at_offset(caret)); enter_insert(mut v, buf, "A"); .Consumed }
+        "o" => {
+            v.insert_history_mark = buf.undo_stack.len()
+            let le = buf.line_end(buf.line_at_offset(caret))
+            caret = buf.edit(le, le, nl, caret, false)
+            v.insert_typed = ""
+            v.last_change = "o"
+            v.block_insert_active = false
+            v.mode = .Insert
+            .Consumed
+        }
+        "O" => {
+            v.insert_history_mark = buf.undo_stack.len()
+            let ls = buf.line_start(buf.line_at_offset(caret))
+            let _ = buf.edit(ls, ls, nl, caret, false)
+            caret = ls
+            v.insert_typed = ""
+            v.last_change = "O"
+            v.block_insert_active = false
+            v.mode = .Insert
+            .Consumed
+        }
+        "R" => {
+            v.insert_history_mark = buf.undo_stack.len()
+            v.insert_typed = ""
+            v.last_change = "R"
+            v.block_insert_active = false
+            v.mode = .Replace
+            .Consumed
+        }
+        "r" => { v.pending = "r"; .Consumed }
+        "d" | "y" | "c" => { v.pending = ch.clone(); v.count = if had_cnt { cnt } else { 0u64 }; .Consumed }
+        "x" => {
+            let le = buf.line_end(buf.line_at_offset(caret))
+            if caret < le {
+                let end = caret
+                for _ in 0u64..cnt {
+                    if end < le { end = buf.next_char(end) }
+                }
+                yank = buf.text[caret..end].clone()
+                v.yank_kind = .Char
+                v.yank_linewise = false
+                v.yanked_to_clipboard = true
+                caret = vim_clamp_normal(buf, buf.edit(caret, end, "", caret, false))
+                v.last_change = "x"
+            }
+            .Consumed
+        }
+        "D" => {
+            let le = buf.line_end(buf.line_at_offset(caret))
+            yank = buf.text[caret..le].clone()
+            v.yank_kind = .Char
+            v.yank_linewise = false
+            v.yanked_to_clipboard = true
+            caret = vim_clamp_normal(buf, buf.edit(caret, le, "", caret, false))
+            v.last_change = "D"
+            .Consumed
+        }
+        "C" => {
+            let le = buf.line_end(buf.line_at_offset(caret))
+            yank = buf.text[caret..le].clone()
+            v.yank_kind = .Char
+            v.yank_linewise = false
+            v.yanked_to_clipboard = true
+            v.insert_history_mark = buf.undo_stack.len()
+            caret = buf.edit(caret, le, "", caret, false)
+            v.insert_typed = ""
+            v.last_change = "C"
+            v.mode = .Insert
+            .Consumed
+        }
+        "Y" => {
+            // Rust parity: `Y` yanks charwise from caret to end of line (matching `D` and `C`)!
+            let le = buf.line_end(buf.line_at_offset(caret))
+            yank = buf.text[caret..le].clone()
+            v.yank_kind = .Char
+            v.yank_linewise = false
+            v.yanked_to_clipboard = true
+            .Consumed
+        }
+        "p" | "P" => {
+            paste_yank(mut v, mut buf, mut caret, yank, ch == "p")
+            v.last_change = ch.clone()
+            .Consumed
+        }
+        "~" => {
+            let le = buf.line_end(buf.line_at_offset(caret))
+            if caret < le {
+                let next = buf.next_char(caret)
+                let swapped = transform_case_str(buf.text[caret..next].clone(), 0u8)
+                let after = buf.edit(caret, next, swapped, caret, false)
+                caret = vim_clamp_normal(buf, after)
+                v.last_change = "~"
+            }
+            .Consumed
+        }
+        "J" => {
+            let ln = buf.line_at_offset(caret)
+            if ln + 1u64 < buf.line_count() {
+                let ls = buf.line_start(ln)
+                let le = buf.line_end(ln)
+                let cur_line = buf.text[ls..le].clone()
+                let next_nb = first_nonblank(buf, ln + 1u64)
+                let sep = if cur_line.is_empty() || cur_line.ends_with(" ") || cur_line.ends_with("\t") { "" } else { " " }
+                let _ = buf.edit(le, next_nb, sep, caret, false)
+                caret = vim_clamp_normal(buf, le)
+                v.last_change = "J"
+            }
+            .Consumed
+        }
+        "u" => {
+            if buf.undo() is .Some(c) { caret = vim_clamp_normal(buf, c) }
+            .Consumed
+        }
+        "." => {
+            let rep = v.last_change.clone()
+            let typed = v.last_typed.clone()
+            match rep {
+                "dd" => {
+                    let ln = buf.line_at_offset(caret)
+                    caret = delete_lines(mut buf, ln, ln, mut yank, mut v, caret)
+                }
+                "dw" => {
+                    let le = buf.line_end(buf.line_at_offset(caret))
+                    let dest = vim_move_word_fwd(buf, caret, false)
+                    if dest > le { dest = le }
+                    caret = vim_clamp_normal(buf, buf.edit(caret, dest, "", caret, false))
+                }
+                "D" => {
+                    let le = buf.line_end(buf.line_at_offset(caret))
+                    caret = vim_clamp_normal(buf, buf.edit(caret, le, "", caret, false))
+                }
+                "x" => {
+                    let le = buf.line_end(buf.line_at_offset(caret))
+                    if caret < le { caret = vim_clamp_normal(buf, buf.edit(caret, buf.next_char(caret), "", caret, false)) }
+                }
+                "~" => {
+                    let le = buf.line_end(buf.line_at_offset(caret))
+                    if caret < le {
+                        let next = buf.next_char(caret)
+                        let sw = transform_case_str(buf.text[caret..next].clone(), 0u8)
+                        caret = vim_clamp_normal(buf, buf.edit(caret, next, sw, caret, false))
+                    }
+                }
+                "r" => {
+                    let le = buf.line_end(buf.line_at_offset(caret))
+                    if !typed.is_empty() && caret < le {
+                        let _ = buf.edit(caret, buf.next_char(caret), typed, caret, false)
+                    }
+                }
+                "J" => {
+                    let ln = buf.line_at_offset(caret)
+                    if ln + 1u64 < buf.line_count() {
+                        let le = buf.line_end(ln)
+                        let sep = if buf.line_text(ln).is_empty() || buf.line_text(ln).ends_with(" ") { "" } else { " " }
+                        let _ = buf.edit(le, first_nonblank(buf, ln + 1u64), sep, caret, false)
+                        caret = vim_clamp_normal(buf, le)
+                    }
+                }
+                "p" | "P" => paste_yank(mut v, mut buf, mut caret, yank, rep == "p"),
+                "i" | "I" | "a" | "A" => {
+                    let at = if rep == "I" { first_nonblank(buf, buf.line_at_offset(caret)) }
+                        else if rep == "A" { buf.line_end(buf.line_at_offset(caret)) }
+                        else if rep == "a" && caret < buf.line_end(buf.line_at_offset(caret)) { buf.next_char(caret) }
+                        else { caret }
+                    let after = buf.edit(at, at, typed, caret, false)
+                    caret = vim_clamp_normal(buf, if after > at { buf.prev_char(after) } else { at })
+                }
+                "o" => {
+                    let le = buf.line_end(buf.line_at_offset(caret))
+                    let after = buf.edit(le, le, "${nl}${typed}", caret, false)
+                    caret = vim_clamp_normal(buf, if after > 0u64 { buf.prev_char(after) } else { 0u64 })
+                }
+                "O" => {
+                    let ls = buf.line_start(buf.line_at_offset(caret))
+                    let _ = buf.edit(ls, ls, "${typed}${nl}", caret, false)
+                    caret = vim_clamp_normal(buf, ls + typed.len())
+                }
+                "R" => {
+                    let le = buf.line_end(buf.line_at_offset(caret))
+                    let tchars = str_char_count(typed)
+                    let end = caret
+                    for _ in 0u64..tchars { if end < le { end = buf.next_char(end) } }
+                    let after = buf.edit(caret, end, typed, caret, false)
+                    caret = vim_clamp_normal(buf, if after > caret { buf.prev_char(after) } else { caret })
+                }
+                "cw" => {
+                    let dest = vim_cw_end(buf, caret)
+                    let after = buf.edit(caret, dest, typed, caret, false)
+                    caret = vim_clamp_normal(buf, if after > caret { buf.prev_char(after) } else { caret })
+                }
+                "cc" => {
+                    let ln = buf.line_at_offset(caret)
+                    let after = buf.edit(buf.line_start(ln), buf.line_end(ln), typed, caret, false)
+                    caret = vim_clamp_normal(buf, if after > 0u64 { buf.prev_char(after) } else { 0u64 })
+                }
+                "C" => {
+                    let le = buf.line_end(buf.line_at_offset(caret))
+                    let after = buf.edit(caret, le, typed, caret, false)
+                    caret = vim_clamp_normal(buf, if after > caret { buf.prev_char(after) } else { caret })
+                }
+                _ => (),
+            }
+            .Consumed
+        }
+        _ => .Consumed,
+    }
+}

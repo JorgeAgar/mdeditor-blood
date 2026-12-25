@@ -1,0 +1,47 @@
+Package {
+    name: "mdeditor"
+    entry: "mdeditor.main"
+    deps: [
+        Dep { name: "mdcore" }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
+        Dep { name: "math.tex", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["md_host_*"]
+        linux: Link {
+            c_sources: [
+                "native/host_linux.c",
+                "native/proto/xdg-shell-protocol.c",
+                "native/proto/xdg-decoration-protocol.c",
+                "native/proto/primary-selection-protocol.c",
+            ]
+            include_dirs: ["native", "native/proto"]
+            c_flags: [
+                "-std=c23",
+                "-O2",
+                "-I/usr/include/pango-1.0",
+                "-I/usr/include/cairo",
+                "-I/usr/include/pixman-1",
+                "-I/usr/include/harfbuzz",
+                "-I/usr/include/glib-2.0",
+                "-I/usr/lib/glib-2.0/include",
+                "-I/usr/include/freetype2",
+                "-I/usr/include/dbus-1.0",
+                "-I/usr/lib/dbus-1.0/include",
+                "-pthread",
+            ]
+            libs: [
+                "wayland-client",
+                "wayland-cursor",
+                "xkbcommon",
+                "dl",
+                "m",
+                "pthread",
+            ]
+        }
+    } }
+}

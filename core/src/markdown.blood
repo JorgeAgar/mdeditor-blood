@@ -1,0 +1,1413 @@
+namespace mdcore
+
+pub const STYLE_BOLD: u8 = 1u8
+pub const STYLE_ITALIC: u8 = 2u8
+pub const STYLE_STRIKE: u8 = 4u8
+pub const STYLE_CODE: u8 = 8u8
+pub const STYLE_LINK: u8 = 16u8
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub style: u8
+    pub link: Option<u32>
+}
+
+@derive(Eq, Hash, Show)
+pub enum Link {
+    Url(str)
+    Footnote(str)
+}
+
+@derive(Eq, Hash, Show)
+pub struct RichText {
+    pub text: str
+    pub spans: Vec<Span>
+    pub links: Vec<Link>
+}
+
+pub fn RichText.empty() -> RichText {
+    RichText {
+        text: "",
+        spans: Vec.new<Span>(),
+        links: Vec.new<Link>(),
+    }
+}
+
+pub fn RichText.plain(s: str) -> RichText {
+    let rt = RichText.empty()
+    rt.push(s, 0u8, .None)
+    rt
+}
+
+pub fn RichText.add_link(mut rt: RichText, move link: Link) -> u32 {
+    let id = rt.links.len().to_u32()
+    rt.links.push(move link)
+    id
+}
+
+pub fn RichText.push(mut rt: RichText, s: str, style: u8, link: Option<u32>) {
+    if s.is_empty() { return }
+    let start = rt.text.len()
+    rt.text.push(s)
+    let end = rt.text.len()
+    let n = rt.spans.len()
+    if n > 0u64 {
+        let last = rt.spans[n - 1u64]
+        if last.style == style && last.link == link && last.end == start {
+            rt.spans[n - 1u64] = Span { start: last.start, end, style, link }
+            return
+        }
+    }
+    rt.spans.push(Span { start, end, style, link })
+}
+
+pub fn RichText.push_math(mut rt: RichText, tex: str, style: u8, link: Option<u32>) {
+    let m = latex_to_unicode(tex)
+    let pos: u64 = 0u64
+    for r in m.italic {
+        if r.start > pos {
+            rt.push(m.text[pos..r.start], style, link)
+        }
+        rt.push(m.text[r.start..r.end], style | STYLE_ITALIC, link)
+        pos = r.end
+    }
+    if pos < m.text.len() {
+        rt.push(m.text[pos..m.text.len()], style, link)
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct Image {
+    pub url: str
+    pub alt: str
+    pub link: Option<str>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Align {
+    None
+    Left
+    Center
+    Right
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Callout {
+    Note
+    Tip
+    Important
+    Warning
+    Caution
+}
+
+@derive(Eq, Hash, Show)
+pub struct ListItem {
+    pub checked: Option<bool>
+    pub blocks: Vec<Block>
+}
+
+@derive(Eq, Hash, Show)
+pub enum Block {
+    Heading { level: u8, text: RichText, slug: str }
+    Paragraph { text: RichText }
+    Images { images: Vec<Image> }
+    Code { lang: str, code: str, highlights: Vec<Highlight> }
+    Quote { callout: Option<Callout>, blocks: Vec<Block> }
+    List { start: Option<u64>, items: Vec<ListItem> }
+    Table { aligns: Vec<Align>, header: Vec<RichText>, rows: Vec<Vec<RichText>> }
+    Footnote { label: str, blocks: Vec<Block> }
+    Math { tex: str }
+    Mermaid { src: str }
+    Rule
+}
+
+@derive(Eq, Hash, Show)
+pub struct Document {
+    pub blocks: Vec<Block>
+    pub starts: Vec<u64>
+    pub ends: Vec<u64>
+    pub children: Vec<Vec<u64>>
+}
+
+pub fn Document.empty() -> Document {
+    Document {
+        blocks: Vec.new<Block>(),
+        starts: Vec.new<u64>(),
+        ends: Vec.new<u64>(),
+        children: Vec.new<Vec<u64>>(),
+    }
+}
+
+/// GitHub-compatible heading slugifier.
+pub fn slugify(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        if c >= 65u32 && c <= 90u32 {
+            out.push_byte((c + 32u32).to_u8())
+        } else if (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 45u32 || c == 95u32 {
+            out.push_byte(c.to_u8())
+        } else if c == 32u32 {
+            out.push_byte('-')
+        } else if c >= 0x80u32 {
+            // Keep non-ASCII letters/digits (UTF-8 encoded)
+            if c < 0x800u32 {
+                out.push_byte((0xc0u32 | (c >> 6u32)).to_u8())
+                out.push_byte((0x80u32 | (c & 0x3fu32)).to_u8())
+            } else if c < 0x10000u32 {
+                out.push_byte((0xe0u32 | (c >> 12u32)).to_u8())
+                out.push_byte((0x80u32 | ((c >> 6u32) & 0x3fu32)).to_u8())
+                out.push_byte((0x80u32 | (c & 0x3fu32)).to_u8())
+            } else {
+                out.push_byte((0xf0u32 | (c >> 18u32)).to_u8())
+                out.push_byte((0x80u32 | ((c >> 12u32) & 0x3fu32)).to_u8())
+                out.push_byte((0x80u32 | ((c >> 6u32) & 0x3fu32)).to_u8())
+                out.push_byte((0x80u32 | (c & 0x3fu32)).to_u8())
+            }
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn dedup_slug(base: str, mut seen: Set<str>) -> str {
+    if !seen.contains(base) {
+        let r = base.clone()
+        seen.insert(base.clone())
+        return r
+    }
+    let n: u64 = 1u64
+    loop {
+        let cand = "${base}-${n}"
+        if !seen.contains(cand) {
+            let r = cand.clone()
+            seen.insert(move cand)
+            return r
+        }
+        n = n + 1u64
+    }
+}
+
+/// Skip optional UTF-8 BOM and YAML (`---`) or TOML (`+++`) front matter at start of file.
+/// Returns byte offset where Markdown body begins.
+priv fn skip_front_matter(src: [u8]) -> u64 {
+    let n = src.len()
+    let pos: u64 = 0u64
+    if n >= 3u64 && src[0u64] == 0xefu8 && src[1u64] == 0xbbu8 && src[2u64] == 0xbfu8 {
+        pos = 3u64
+    }
+    if pos + 3u64 > n { return pos }
+    let delim: u8 = if src[pos] == '-' && src[pos + 1u64] == '-' && src[pos + 2u64] == '-' {
+        '-'
+    } else if src[pos] == '+' && src[pos + 1u64] == '+' && src[pos + 2u64] == '+' {
+        '+'
+    } else {
+        return pos
+    }
+    let p = pos + 3u64
+    while p < n && (src[p] == ' ' || src[p] == '\t') { p = p + 1u64 }
+    if p < n && src[p] == '\r' { p = p + 1u64 }
+    if p >= n || src[p] != '\n' { return pos }
+    p = p + 1u64
+    while p < n {
+        let ls = p
+        let le = std.bytes.find_byte(src, p, n, '\n')
+        let line_end_no_cr = if le > ls && src[le - 1u64] == '\r' { le - 1u64 } else { le }
+        if line_end_no_cr - ls >= 3u64 && src[ls] == delim && src[ls + 1u64] == delim && src[ls + 2u64] == delim {
+            let k = ls + 3u64
+            let only_ws = true
+            while k < line_end_no_cr {
+                if src[k] != ' ' && src[k] != '\t' { only_ws = false; break }
+                k = k + 1u64
+            }
+            if only_ws {
+                return if le < n { le + 1u64 } else { n }
+            }
+        }
+        p = if le < n { le + 1u64 } else { n }
+    }
+    pos
+}
+
+priv fn ascii_lower_bytes(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn map_align(a: md.Align) -> Align {
+    match a {
+        .None => .None,
+        .Left => .Left,
+        .Center => .Center,
+        .Right => .Right,
+    }
+}
+
+priv fn parse_callout_marker(s: str) -> Option<(Callout, u64)> {
+    let b: [u8] = s
+    if b.len() < 7u64 || b[0u64] != '[' || b[1u64] != '!' { return .None }
+    let close = std.bytes.find_byte(b, 2u64, b.len(), ']')
+    if close >= b.len() { return .None }
+    let kind_str = ascii_lower_bytes(s[2u64..close])
+    let callout: Option<Callout> = match kind_str {
+        "note" => .Some(.Note),
+        "tip" => .Some(.Tip),
+        "important" => .Some(.Important),
+        "warning" => .Some(.Warning),
+        "caution" => .Some(.Caution),
+        _ => .None,
+    }
+    if callout is .Some(c) {
+        let after = close + 1u64
+        while after < b.len() && (b[after] == ' ' || b[after] == '\t') { after = after + 1u64 }
+        if after == b.len() {
+            return .Some((c, after))
+        }
+        if b[after] == '\n' {
+            return .Some((c, after + 1u64))
+        }
+    }
+    .None
+}
+
+/// Pre-scan inline Markdown bytes and replace valid `$...$` math spans (outside backtick code spans)
+/// with ASCII sentinel tokens `\x1e<idx>\x1f` so CommonMark emphasis (`_`, `*`, `~`, `\`) cannot
+/// split or corrupt LaTeX expressions like `$\alpha_i \le \beta_{ij}$`.
+priv fn protect_inline_math(bytes: [u8]) -> (Vec<u8>, Vec<str>) {
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let stash: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+
+    while i < n {
+        // Skip backtick code spans verbatim (respecting run length)
+        if bytes[i] == '`' {
+            let run: u64 = 0u64
+            while i + run < n && bytes[i + run] == '`' { run = run + 1u64 }
+            let j = i + run
+            let closed: Option<u64> = .None
+            while j < n {
+                if bytes[j] == '`' {
+                    let crun: u64 = 0u64
+                    while j + crun < n && bytes[j + crun] == '`' { crun = crun + 1u64 }
+                    if crun == run {
+                        closed = .Some(j + crun)
+                        break
+                    }
+                    j = j + crun
+                } else {
+                    j = j + 1u64
+                }
+            }
+            if closed is .Some(end_bt) {
+                out.push_bytes(bytes[i..end_bt])
+                i = end_bt
+            } else {
+                out.push_bytes(bytes[i..i + run])
+                i = i + run
+            }
+            continue
+        }
+
+        // Single `$` (not escaped `\$`, not `$$`)
+        if bytes[i] == '$' {
+            let bs: u64 = 0u64
+            let k = i
+            while k > 0u64 && bytes[k - 1u64] == '\\' {
+                bs = bs + 1u64
+                k = k - 1u64
+            }
+            let escaped = (bs & 1u64) == 1u64
+            if !escaped && i + 1u64 < n && bytes[i + 1u64] != '$' && bytes[i + 1u64] != ' ' && bytes[i + 1u64] != '\t' && bytes[i + 1u64] != '\n' {
+                let j = i + 1u64
+                let found: Option<u64> = .None
+                while j < n {
+                    if bytes[j] == '\\' && j + 1u64 < n {
+                        j = j + 2u64
+                        continue
+                    }
+                    if bytes[j] == '$' {
+                        if bytes[j - 1u64] != ' ' && bytes[j - 1u64] != '\t' && bytes[j - 1u64] != '\n' {
+                            let after_digit = j + 1u64 < n && bytes[j + 1u64] >= '0' && bytes[j + 1u64] <= '9'
+                            if !after_digit {
+                                found = .Some(j)
+                            }
+                        }
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if found is .Some(end_pos) {
+                    let idx = stash.len()
+                    stash.push(std.text.from_utf8_lossy(bytes[i + 1u64..end_pos]))
+                    out.push_byte(0x1eu8)
+                    out.push_str("${idx}")
+                    out.push_byte(0x1fu8)
+                    i = end_pos + 1u64
+                    continue
+                }
+            }
+        }
+
+        out.push_byte(bytes[i])
+        i = i + 1u64
+    }
+
+    (std.bytes.Bytes.into_vec(move out), stash)
+}
+
+/// Parse text with protected math sentinels (`\x1e<idx>\x1f`), inline `$...$` math, and `[^label]` footnotes into `RichText`.
+priv fn push_text_with_math_and_footnotes(
+    mut rt: RichText,
+    s: str,
+    style: u8,
+    link: Option<u32>,
+    fn_labels: Set<str>,
+    math_stash: [str],
+) {
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0u64
+    let plain_start: u64 = 0u64
+
+    while i < n {
+        // Protected inline math sentinel \x1e<idx>\x1f
+        if b[i] == 0x1eu8 && math_stash.len() > 0u64 {
+            let end_s = std.bytes.find_byte(b, i + 1u64, n, 0x1fu8)
+            if end_s < n && end_s > i + 1u64 {
+                let idx: u64 = 0u64
+                let ok = true
+                for p in (i + 1u64)..end_s {
+                    if b[p] >= '0' && b[p] <= '9' {
+                        idx = idx * 10u64 + (b[p] - '0').to_u64()
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+                if ok && idx < math_stash.len() {
+                    if i > plain_start {
+                        rt.push(s[plain_start..i], style, link)
+                    }
+                    rt.push_math(math_stash[idx], style, link)
+                    i = end_s + 1u64
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+        // Inline footnote ref [^label]
+        if b[i] == '[' && i + 2u64 < n && b[i + 1u64] == '^' && fn_labels.len() > 0u64 {
+            let close = std.bytes.find_byte(b, i + 2u64, n, ']')
+            if close < n && close > i + 2u64 {
+                let raw_label = s[i + 2u64..close]
+                let key = ascii_lower_bytes(raw_label)
+                if fn_labels.contains(key) {
+                    if i > plain_start {
+                        rt.push(s[plain_start..i], style, link)
+                    }
+                    let fn_id = rt.add_link(.Footnote(raw_label.clone()))
+                    rt.push("[${raw_label}]", style | STYLE_LINK, .Some(fn_id))
+                    i = close + 1u64
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+        // Inline math $...$ fallback (single $, not $$)
+        if b[i] == '$' && (i == 0u64 || b[i - 1u64] != '\\') {
+            if i + 1u64 < n && b[i + 1u64] != '$' && b[i + 1u64] != ' ' && b[i + 1u64] != '\t' && b[i + 1u64] != '\n' {
+                let j = i + 1u64
+                let found: Option<u64> = .None
+                while j < n {
+                    if b[j] == '\\' && j + 1u64 < n {
+                        j = j + 2u64
+                        continue
+                    }
+                    if b[j] == '$' {
+                        if b[j - 1u64] != ' ' && b[j - 1u64] != '\t' && b[j - 1u64] != '\n' {
+                            let after_digit = j + 1u64 < n && b[j + 1u64] >= '0' && b[j + 1u64] <= '9'
+                            if !after_digit {
+                                found = .Some(j)
+                            }
+                        }
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if found is .Some(end_pos) {
+                    if i > plain_start {
+                        rt.push(s[plain_start..i], style, link)
+                    }
+                    let tex = s[i + 1u64..end_pos]
+                    rt.push_math(tex, style, link)
+                    i = end_pos + 1u64
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if plain_start < n {
+        rt.push(s[plain_start..n], style, link)
+    }
+}
+
+priv struct InlineResult {
+    rt: RichText
+    images: Vec<Image>
+    only_images: bool
+    display_maths: Vec<str>
+    has_display_math: bool
+}
+
+/// Extract display math `$$...$$` segments from a paragraph if present.
+/// Returns pieces as `(is_math, text)`.
+priv fn split_display_math(raw: [u8]) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = Vec.new<(bool, str)>()
+    let n = raw.len()
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i + 1u64 < n {
+        if raw[i] == '$' && raw[i + 1u64] == '$' && (i == 0u64 || raw[i - 1u64] != '\\') {
+            // Find closing $$
+            let j = i + 2u64
+            let found: Option<u64> = .None
+            while j + 1u64 < n {
+                if raw[j] == '\\' && j + 1u64 < n { j = j + 2u64; continue }
+                if raw[j] == '$' && raw[j + 1u64] == '$' {
+                    found = .Some(j)
+                    break
+                }
+                j = j + 1u64
+            }
+            if found is .Some(end_pos) {
+                if i > seg_start {
+                    let pre = std.text.from_utf8_lossy(raw[seg_start..i])
+                    if !pre.trim().is_empty() {
+                        out.push((false, move pre))
+                    }
+                }
+                let tex = std.text.from_utf8_lossy(raw[i + 2u64..end_pos]).trim()
+                if !tex.is_empty() {
+                    out.push((true, move tex))
+                }
+                i = end_pos + 2u64
+                seg_start = i
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    if seg_start < n {
+        let rest = std.text.from_utf8_lossy(raw[seg_start..n])
+        if !rest.trim().is_empty() || out.is_empty() {
+            out.push((false, move rest))
+        }
+    }
+    out
+}
+
+priv struct InlineAcc {
+    rt: RichText
+    images: Vec<Image>
+    has_non_img_text: bool
+    bold_depth: u64
+    italic_depth: u64
+    strike_depth: u64
+    link_stack: Vec<(u32, str)>
+    img_depth: u64
+    img_url: str
+    img_alt: std.bytes.Bytes
+}
+
+priv fn step_inline_ev(
+    mut acc: InlineAcc,
+    ev: md.Inline,
+    keep_soft_breaks: bool,
+    fn_labels: Set<str>,
+    math_stash: [str],
+) {
+    let cur_style: u8 = (if acc.bold_depth > 0u64 { STYLE_BOLD } else { 0u8 })
+        | (if acc.italic_depth > 0u64 { STYLE_ITALIC } else { 0u8 })
+        | (if acc.strike_depth > 0u64 { STYLE_STRIKE } else { 0u8 })
+        | (if acc.link_stack.len() > 0u64 { STYLE_LINK } else { 0u8 })
+    let cur_link: Option<u32> = if acc.link_stack.len() > 0u64 {
+        .Some(acc.link_stack[acc.link_stack.len() - 1u64].0)
+    } else {
+        .None
+    }
+
+    match ev {
+        .Text { text } => {
+            let s = std.text.from_utf8_lossy(text)
+            if acc.img_depth > 0u64 {
+                acc.img_alt.push_str(s)
+            } else {
+                if !s.trim().is_empty() { acc.has_non_img_text = true }
+                push_text_with_math_and_footnotes(mut acc.rt, s, cur_style, cur_link, fn_labels, math_stash)
+            }
+        }
+        .Code { text } => {
+            let s = std.text.from_utf8_lossy(text)
+            if acc.img_depth > 0u64 {
+                acc.img_alt.push_str(s)
+            } else {
+                acc.has_non_img_text = true
+                acc.rt.push(s, cur_style | STYLE_CODE, cur_link)
+            }
+        }
+        .Html { text } => {
+            let s = std.text.from_utf8_lossy(text)
+            if s == "<br>" || s == "<br/>" || s == "<br />" || s == "<BR>" {
+                if acc.img_depth == 0u64 {
+                    acc.rt.push("\n", cur_style, cur_link)
+                }
+            }
+        }
+        .Autolink { kind, text, .. } => {
+            let s = std.text.from_utf8_lossy(text)
+            if acc.img_depth > 0u64 {
+                acc.img_alt.push_str(s)
+            } else {
+                acc.has_non_img_text = true
+                let url = match kind {
+                    .Email => "mailto:${s}",
+                    .Www => "https://${s}",
+                    _ => s.clone(),
+                }
+                let id = acc.rt.add_link(.Url(move url))
+                acc.rt.push(s, cur_style | STYLE_LINK, .Some(id))
+            }
+        }
+        .Open { tag } => {
+            match tag {
+                .Strong => acc.bold_depth = acc.bold_depth + 1u64,
+                .Em => acc.italic_depth = acc.italic_depth + 1u64,
+                .Del => acc.strike_depth = acc.strike_depth + 1u64,
+            }
+        }
+        .Close { tag } => {
+            match tag {
+                .Strong => if acc.bold_depth > 0u64 { acc.bold_depth = acc.bold_depth - 1u64 },
+                .Em => if acc.italic_depth > 0u64 { acc.italic_depth = acc.italic_depth - 1u64 },
+                .Del => if acc.strike_depth > 0u64 { acc.strike_depth = acc.strike_depth - 1u64 },
+            }
+        }
+        .Link { dest, .. } => {
+            let url = std.text.from_utf8_lossy(dest)
+            let id = acc.rt.add_link(.Url(url.clone()))
+            acc.link_stack.push((id, move url))
+        }
+        .EndLink => {
+            if acc.link_stack.len() > 0u64 {
+                let _ = acc.link_stack.pop() ?? (0u32, "")
+            }
+        }
+        .Image { dest, .. } => {
+            if acc.img_depth == 0u64 {
+                acc.img_url = std.text.from_utf8_lossy(dest)
+                acc.img_alt.clear()
+            }
+            acc.img_depth = acc.img_depth + 1u64
+        }
+        .EndImage => {
+            if acc.img_depth > 0u64 {
+                acc.img_depth = acc.img_depth - 1u64
+                if acc.img_depth == 0u64 {
+                    let alt = std.text.from_utf8_lossy(acc.img_alt.view_of())
+                    let parent_link: Option<str> = if acc.link_stack.len() > 0u64 {
+                        .Some(acc.link_stack[acc.link_stack.len() - 1u64].1.clone())
+                    } else {
+                        .None
+                    }
+                    let url_copy = acc.img_url.clone()
+                    let disp = if alt.is_empty() { "[image]" } else { "[${alt}]" }
+                    let target_url = if parent_link is .Some(pl) { pl.clone() } else { url_copy.clone() }
+                    let id = acc.rt.add_link(.Url(move target_url))
+                    acc.rt.push(disp, cur_style | STYLE_LINK, .Some(id))
+                    acc.images.push(Image { url: move url_copy, alt: move alt, link: move parent_link })
+                    acc.img_url = ""
+                    acc.img_alt.clear()
+                }
+            }
+        }
+        .Break { kind } => {
+            if acc.img_depth > 0u64 {
+                acc.img_alt.push_byte(' ')
+            } else {
+                match kind {
+                    .Hard => acc.rt.push("\n", cur_style, cur_link),
+                    .Soft => acc.rt.push(if keep_soft_breaks { "\n" } else { " " }, cur_style, cur_link),
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_rich_inlines(
+    mut inlines: md.Inlines,
+    bytes: [u8],
+    is_cell: bool,
+    keep_soft_breaks: bool,
+    fn_labels: Set<str>,
+) -> InlineResult {
+    let acc = InlineAcc {
+        rt: RichText.empty(),
+        images: Vec.new<Image>(),
+        has_non_img_text: false,
+        bold_depth: 0u64,
+        italic_depth: 0u64,
+        strike_depth: 0u64,
+        link_stack: Vec.new<(u32, str)>(),
+        img_depth: 0u64,
+        img_url: "",
+        img_alt: std.bytes.Bytes.new(),
+    }
+
+    let has_dollar = std.bytes.find_byte(bytes, 0u64, bytes.len(), '$') < bytes.len()
+    if has_dollar {
+        let (protected, stash) = protect_inline_math(bytes)
+        let pv = protected.view_of()
+        let sv = stash.view_of()
+        if is_cell {
+            inlines.parse_cell(pv) { ev => step_inline_ev(mut acc, ev, keep_soft_breaks, fn_labels, sv) }
+        } else {
+            inlines.parse(pv) { ev => step_inline_ev(mut acc, ev, keep_soft_breaks, fn_labels, sv) }
+        }
+    } else {
+        let empty_stash: [str; 0] = []
+        if is_cell {
+            inlines.parse_cell(bytes) { ev => step_inline_ev(mut acc, ev, keep_soft_breaks, fn_labels, empty_stash) }
+        } else {
+            inlines.parse(bytes) { ev => step_inline_ev(mut acc, ev, keep_soft_breaks, fn_labels, empty_stash) }
+        }
+    }
+
+    let only_images = !acc.has_non_img_text && acc.images.len() > 0u64
+    InlineResult {
+        rt: move acc.rt,
+        images: move acc.images,
+        only_images,
+        display_maths: Vec.new<str>(),
+        has_display_math: false,
+    }
+}
+
+priv struct FootnoteDef {
+    label: str
+    body: str
+    src_start: u64
+    src_end: u64
+}
+
+/// Pre-scan footnote definitions `[^label]: text` (with optional indented continuation lines).
+/// Returns `(cleaned_body, defs, label_set)` where cleaned_body replaces footnote lines with spaces
+/// of equal byte length so all original byte offsets in the rest of the document stay 100% exact!
+priv fn extract_footnotes(src: [u8], base_offset: u64) -> (Vec<u8>, Vec<FootnoteDef>, Set<str>) {
+    let n = src.len()
+    let cleaned = std.bytes.Bytes.with_capacity(n)
+    let defs: Vec<FootnoteDef> = Vec.new<FootnoteDef>()
+    let labels: Set<str> = Set.new<str>()
+
+    let i: u64 = 0u64
+    let in_fence = false
+    let fence_ch: u8 = 0u8
+    let fence_len: u64 = 0u64
+
+    while i < n {
+        let ls = i
+        let le = std.bytes.find_byte(src, i, n, '\n')
+        let next_i = if le < n { le + 1u64 } else { n }
+        let line_no_cr = if le > ls && src[le - 1u64] == '\r' { le - 1u64 } else { le }
+
+        // Track fenced code blocks so we never strip `[^x]:` inside code!
+        let p = ls
+        let spaces: u64 = 0u64
+        while p < line_no_cr && src[p] == ' ' && spaces < 4u64 { p = p + 1u64; spaces = spaces + 1u64 }
+        if spaces < 4u64 && p + 2u64 < line_no_cr && (src[p] == '`' || src[p] == '~') {
+            let ch = src[p]
+            let cnt: u64 = 0u64
+            while p + cnt < line_no_cr && src[p + cnt] == ch { cnt = cnt + 1u64 }
+            if cnt >= 3u64 {
+                if !in_fence {
+                    in_fence = true
+                    fence_ch = ch
+                    fence_len = cnt
+                } else if ch == fence_ch && cnt >= fence_len {
+                    in_fence = false
+                }
+            }
+        }
+
+        if !in_fence && spaces < 4u64 && p + 3u64 < line_no_cr && src[p] == '[' && src[p + 1u64] == '^' {
+            let close = std.bytes.find_byte(src, p + 2u64, line_no_cr, ']')
+            if close < line_no_cr && close > p + 2u64 && close + 1u64 < line_no_cr && src[close + 1u64] == ':' {
+                let label = std.text.from_utf8_lossy(src[p + 2u64..close])
+                let body = std.bytes.Bytes.new()
+                let first_start = close + 2u64
+                while first_start < line_no_cr && (src[first_start] == ' ' || src[first_start] == '\t') {
+                    first_start = first_start + 1u64
+                }
+                body.push_bytes(src[first_start..line_no_cr])
+                // Replace consumed line with spaces + newline to preserve byte offsets
+                for _ in ls..le { cleaned.push_byte(' ') }
+                if le < n { cleaned.push_byte('\n') }
+
+                let cur = next_i
+                let fn_end = le
+                while cur < n {
+                    let cls = cur
+                    let cle = std.bytes.find_byte(src, cur, n, '\n')
+                    let cnext = if cle < n { cle + 1u64 } else { n }
+                    let cline_no_cr = if cle > cls && src[cle - 1u64] == '\r' { cle - 1u64 } else { cle }
+                    // Indented continuation line (4 spaces or tab) or blank line followed by indented
+                    if cline_no_cr > cls && (src[cls] == '\t' || (cls + 4u64 <= cline_no_cr && src[cls] == ' ' && src[cls + 1u64] == ' ' && src[cls + 2u64] == ' ' && src[cls + 3u64] == ' ')) {
+                        let strip = if src[cls] == '\t' { 1u64 } else { 4u64 }
+                        body.push_byte('\n')
+                        body.push_bytes(src[cls + strip..cline_no_cr])
+                        for _ in cls..cle { cleaned.push_byte(' ') }
+                        if cle < n { cleaned.push_byte('\n') }
+                        fn_end = cle
+                        cur = cnext
+                    } else {
+                        break
+                    }
+                }
+                let key = ascii_lower_bytes(label)
+                labels.insert(move key)
+                defs.push(FootnoteDef {
+                    label: move label,
+                    body: std.text.from_utf8_lossy(body.view_of()),
+                    src_start: base_offset + ls,
+                    src_end: base_offset + fn_end,
+                })
+                i = cur
+                continue
+            }
+        }
+
+        cleaned.push_bytes(src[ls..next_i])
+        i = next_i
+    }
+    (std.bytes.Bytes.into_vec(move cleaned), defs, labels)
+}
+
+priv enum Container {
+    Quote { blocks: Vec<Block>, child_starts: Vec<u64>, src_start: u64 }
+    List { start: Option<u64>, items: Vec<ListItem>, child_starts: Vec<u64>, src_start: u64 }
+    Item { checked: Option<bool>, blocks: Vec<Block>, src_start: u64 }
+}
+
+priv fn push_block_to(
+    mut stack: Vec<Container>,
+    mut doc: Document,
+    move blk: Block,
+    src_start: u64,
+    src_end: u64,
+    move child_starts: Vec<u64>,
+) {
+    let n = stack.len()
+    if n == 0u64 {
+        doc.blocks.push(move blk)
+        doc.starts.push(src_start)
+        doc.ends.push(src_end)
+        doc.children.push(move child_starts)
+        return
+    }
+    let top = stack.pop() ?? .Quote { blocks: Vec.new<Block>(), child_starts: Vec.new<u64>(), src_start: 0u64 }
+    match move top {
+        .Quote { blocks, child_starts: cs, src_start: qs } => {
+            blocks.push(move blk)
+            cs.push(src_start)
+            stack.push(.Quote { blocks: move blocks, child_starts: move cs, src_start: qs })
+        }
+        .Item { checked, blocks, src_start: is } => {
+            blocks.push(move blk)
+            stack.push(.Item { checked, blocks: move blocks, src_start: is })
+        }
+        .List { start, items, child_starts: cs, src_start: ls } => {
+            stack.push(.List { start, items: move items, child_starts: move cs, src_start: ls })
+            doc.blocks.push(move blk)
+            doc.starts.push(src_start)
+            doc.ends.push(src_end)
+            doc.children.push(move child_starts)
+        }
+    }
+}
+
+priv fn close_quote(mut stack: Vec<Container>, mut doc: Document, end_pos: u64) {
+    if stack.len() == 0u64 { return }
+    let top = stack.pop() ?? .Quote { blocks: Vec.new<Block>(), child_starts: Vec.new<u64>(), src_start: 0u64 }
+    match move top {
+        .Quote { blocks, child_starts, src_start } => {
+            let callout: Option<Callout> = .None
+            if blocks.len() > 0u64 {
+                let first = blocks[0u64].clone()
+                if first is .Paragraph { text } {
+                    if parse_callout_marker(text.text) is .Some(pair) {
+                        callout = .Some(pair.0)
+                        let cut = pair.1
+                        if cut >= text.text.len() {
+                            let rest: Vec<Block> = Vec.new<Block>()
+                            for idx in 1u64..blocks.len() {
+                                rest.push(blocks[idx].clone())
+                            }
+                            blocks = rest
+                        } else {
+                            let trimmed_text = text.text[cut..text.text.len()].clone()
+                            let new_spans: Vec<Span> = Vec.new<Span>()
+                            for sp in text.spans {
+                                let s = if sp.start > cut { sp.start - cut } else { 0u64 }
+                                let e = if sp.end > cut { sp.end - cut } else { 0u64 }
+                                if s < e {
+                                    new_spans.push(Span { start: s, end: e, style: sp.style, link: sp.link })
+                                }
+                            }
+                            blocks[0u64] = .Paragraph {
+                                text: RichText { text: move trimmed_text, spans: move new_spans, links: text.links }
+                            }
+                        }
+                    }
+                }
+            }
+            push_block_to(mut stack, mut doc, .Quote { callout, blocks: move blocks }, src_start, end_pos, move child_starts)
+        }
+        other => stack.push(move other),
+    }
+}
+
+priv fn close_item(mut stack: Vec<Container>) {
+    if stack.len() < 2u64 { return }
+    let top = stack.pop() ?? .Item { checked: .None, blocks: Vec.new<Block>(), src_start: 0u64 }
+    match move top {
+        .Item { checked, blocks, src_start } => {
+            let parent = stack.pop() ?? .List { start: .None, items: Vec.new<ListItem>(), child_starts: Vec.new<u64>(), src_start: 0u64 }
+            match move parent {
+                .List { start, items, child_starts, src_start: ls } => {
+                    items.push(ListItem { checked, blocks: move blocks })
+                    child_starts.push(src_start)
+                    stack.push(.List { start, items: move items, child_starts: move child_starts, src_start: ls })
+                }
+                other => {
+                    stack.push(move other)
+                    stack.push(.Item { checked, blocks: move blocks, src_start })
+                }
+            }
+        }
+        other => stack.push(move other),
+    }
+}
+
+priv fn close_list(mut stack: Vec<Container>, mut doc: Document, end_pos: u64) {
+    if stack.len() > 0u64 && stack[stack.len() - 1u64] is .Item { .. } {
+        close_item(mut stack)
+    }
+    if stack.len() == 0u64 { return }
+    let top = stack.pop() ?? .List { start: .None, items: Vec.new<ListItem>(), child_starts: Vec.new<u64>(), src_start: 0u64 }
+    match move top {
+        .List { start, items, child_starts, src_start } => {
+            push_block_to(mut stack, mut doc, .List { start, items: move items }, src_start, end_pos, move child_starts)
+        }
+        other => stack.push(move other),
+    }
+}
+
+/// Detect whether raw source range for a Heading is a Setext `---` underline (3+ dashes)
+/// and return the byte offset of the first `-` on the underline line.
+priv fn setext_dash_rule_offset(raw: [u8], st: u64, en: u64) -> Option<u64> {
+    if en <= st || en > raw.len() { return .None }
+    // Find last line in [st, en)
+    let p = en
+    while p > st && (raw[p - 1u64] == '\n' || raw[p - 1u64] == '\r') { p = p - 1u64 }
+    let ls = p
+    while ls > st && raw[ls - 1u64] != '\n' { ls = ls - 1u64 }
+    if ls <= st { return .None }
+    let q = ls
+    while q < p && raw[q] == ' ' { q = q + 1u64 }
+    let dash_start = q
+    let dashes: u64 = 0u64
+    while q < p && raw[q] == '-' { dashes = dashes + 1u64; q = q + 1u64 }
+    while q < p && (raw[q] == ' ' || raw[q] == '\t') { q = q + 1u64 }
+    if dashes >= 3u64 && q == p {
+        .Some(dash_start)
+    } else {
+        .None
+    }
+}
+
+priv fn process_md_batch(
+    batch: md.Batch,
+    mut inlines: md.Inlines,
+    mut stack: Vec<Container>,
+    mut doc: Document,
+    mut seen_slugs: Set<str>,
+    raw: [u8],
+    base_off: u64,
+    editor_mode: bool,
+    fn_labels: Set<str>,
+) {
+    let evs = batch.events
+    let srcs = batch.sources
+    for idx in 0u64..evs.len() {
+        let ev = evs[idx]
+        let sp = srcs[idx]
+        let abs_start = base_off + sp.start
+        let abs_end = base_off + sp.end
+
+        match ev {
+            .Quote { count } => {
+                for _ in 0u64..count {
+                    stack.push(.Quote {
+                        blocks: Vec.new<Block>(),
+                        child_starts: Vec.new<u64>(),
+                        src_start: abs_start,
+                    })
+                }
+            }
+            .EndQuote { count } => {
+                for _ in 0u64..count {
+                    close_quote(mut stack, mut doc, abs_end)
+                }
+            }
+            .Item { kind, position, task } => {
+                if position is .First { .. } {
+                    let list_start: Option<u64> = match kind {
+                        .Bullet => .None,
+                        .Ordered { start } => .Some(start),
+                    }
+                    stack.push(.List {
+                        start: list_start,
+                        items: Vec.new<ListItem>(),
+                        child_starts: Vec.new<u64>(),
+                        src_start: abs_start,
+                    })
+                }
+                let checked: Option<bool> = match task {
+                    .None => .None,
+                    .Unchecked => .Some(false),
+                    .Checked => .Some(true),
+                }
+                stack.push(.Item { checked, blocks: Vec.new<Block>(), src_start: abs_start })
+            }
+            .EndItem => {
+                close_item(mut stack)
+            }
+            .EndList { count, .. } => {
+                for _ in 0u64..count {
+                    close_list(mut stack, mut doc, abs_end)
+                }
+            }
+            .Heading { level, text } => {
+                let hbytes = text.slice(batch.text)
+                let ir = parse_rich_inlines(mut inlines, hbytes, false, editor_mode, fn_labels)
+                if editor_mode && level == 2u64 {
+                    if setext_dash_rule_offset(raw, abs_start, abs_end) is .Some(dash_off) {
+                        push_block_to(mut stack, mut doc, .Paragraph { text: move ir.rt }, abs_start, dash_off, Vec.new<u64>())
+                        push_block_to(mut stack, mut doc, .Rule, dash_off, abs_end, Vec.new<u64>())
+                        continue
+                    }
+                }
+                let slug = dedup_slug(slugify(ir.rt.text), mut seen_slugs)
+                push_block_to(mut stack, mut doc, .Heading { level: level.to_u8(), text: move ir.rt, slug: move slug }, abs_start, abs_end, Vec.new<u64>())
+            }
+            .Para { text, .. } => {
+                let pbytes = text.slice(batch.text)
+                if std.bytes.find(pbytes, 0u64, pbytes.len(), b"$$") < pbytes.len() {
+                    let parts = split_display_math(pbytes)
+                    for part in move parts {
+                        if part.0 {
+                            push_block_to(mut stack, mut doc, .Math { tex: move part.1 }, abs_start, abs_end, Vec.new<u64>())
+                        } else {
+                            let sub_b: [u8] = part.1
+                            let ir = parse_rich_inlines(mut inlines, sub_b, false, editor_mode, fn_labels)
+                            if ir.only_images {
+                                push_block_to(mut stack, mut doc, .Images { images: move ir.images }, abs_start, abs_end, Vec.new<u64>())
+                            } else if !ir.rt.text.is_empty() {
+                                push_block_to(mut stack, mut doc, .Paragraph { text: move ir.rt }, abs_start, abs_end, Vec.new<u64>())
+                            }
+                        }
+                    }
+                } else {
+                    let ir = parse_rich_inlines(mut inlines, pbytes, false, editor_mode, fn_labels)
+                    if ir.only_images {
+                        push_block_to(mut stack, mut doc, .Images { images: move ir.images }, abs_start, abs_end, Vec.new<u64>())
+                    } else {
+                        push_block_to(mut stack, mut doc, .Paragraph { text: move ir.rt }, abs_start, abs_end, Vec.new<u64>())
+                    }
+                }
+            }
+            .Rule => {
+                push_block_to(mut stack, mut doc, .Rule, abs_start, abs_end, Vec.new<u64>())
+            }
+            .Code { info, text } => {
+                let raw_info = std.text.from_utf8_lossy(info.slice(batch.text)).trim()
+                let ib: [u8] = raw_info
+                let sp_pos = std.bytes.find_byte(ib, 0u64, ib.len(), ' ')
+                let lang = if sp_pos < ib.len() { raw_info[0u64..sp_pos].clone() } else { raw_info.clone() }
+                let code_str = std.text.from_utf8_lossy(text.slice(batch.text))
+                let clean_code = if code_str.ends_with("\n") {
+                    code_str[0u64..code_str.len() - 1u64].clone()
+                } else {
+                    move code_str
+                }
+                let low_lang = ascii_lower_bytes(lang)
+                if low_lang == "math" || low_lang == "latex" || low_lang == "tex" {
+                    push_block_to(mut stack, mut doc, .Math { tex: move clean_code }, abs_start, abs_end, Vec.new<u64>())
+                } else if low_lang == "mermaid" {
+                    push_block_to(mut stack, mut doc, .Mermaid { src: move clean_code }, abs_start, abs_end, Vec.new<u64>())
+                } else {
+                    let hls = highlight(lang, clean_code)
+                    push_block_to(mut stack, mut doc, .Code { lang: move lang, code: move clean_code, highlights: move hls }, abs_start, abs_end, Vec.new<u64>())
+                }
+            }
+            .Raw { .. } => ()
+            .Table { text, layout } => {
+                let tbytes = text.slice(batch.text)
+                let cols = batch.columns[layout.start..layout.end]
+                let aligns: Vec<Align> = Vec.new<Align>()
+                let header: Vec<RichText> = Vec.new<RichText>()
+                for col in cols {
+                    aligns.push(map_align(col.align))
+                    let cbytes = col.cell.slice(tbytes)
+                    let ir = parse_rich_inlines(mut inlines, cbytes, true, editor_mode, fn_labels)
+                    header.push(move ir.rt)
+                }
+                let rows: Vec<Vec<RichText>> = Vec.new<Vec<RichText>>()
+                let child_starts: Vec<u64> = Vec.new<u64>()
+                let body_off = layout.body
+                let row_cells: Vec<md.Span> = Vec.new<md.Span>()
+                let pos = body_off
+                while pos < tbytes.len() {
+                    let r_end = std.bytes.find_byte(tbytes, pos, tbytes.len(), '\n')
+                    let line = tbytes[pos..r_end]
+                    if line.len() > 0u64 {
+                        row_cells.clear()
+                        md.split_table_row(line, mut row_cells)
+                        let row_rts: Vec<RichText> = Vec.new<RichText>()
+                        for ci in 0u64..aligns.len() {
+                            if ci < row_cells.len() {
+                                let cell_bytes = row_cells[ci].slice(line)
+                                let ir = parse_rich_inlines(mut inlines, cell_bytes, true, editor_mode, fn_labels)
+                                row_rts.push(move ir.rt)
+                            } else {
+                                row_rts.push(RichText.empty())
+                            }
+                        }
+                        let row_span = batch.source_span(md.Span { start: text.start + pos, end: text.start + r_end })
+                        child_starts.push(base_off + row_span.start)
+                        rows.push(move row_rts)
+                    }
+                    pos = if r_end < tbytes.len() { r_end + 1u64 } else { tbytes.len() }
+                }
+                push_block_to(mut stack, mut doc, .Table { aligns: move aligns, header: move header, rows: move rows }, abs_start, abs_end, move child_starts)
+            }
+        }
+    }
+}
+
+priv fn parse_internal(src: str, editor_mode: bool, include_footnotes: bool) -> Document {
+    let raw: [u8] = src
+    let base_off = skip_front_matter(raw)
+    let body_slice = raw[base_off..raw.len()]
+
+    let fn_defs: Vec<FootnoteDef> = Vec.new<FootnoteDef>()
+    let fn_labels: Set<str> = Set.new<str>()
+    let doc = Document.empty()
+    let stack: Vec<Container> = Vec.new<Container>()
+    let seen_slugs: Set<str> = Set.new<str>()
+    let es = md.EventStream.new(.Gfm)
+
+    let has_fn_marker = include_footnotes && std.bytes.find(body_slice, 0u64, body_slice.len(), b"[^") < body_slice.len()
+    if has_fn_marker {
+        let (cleaned, defs, labels) = extract_footnotes(body_slice, base_off)
+        fn_defs = defs
+        fn_labels = labels
+        es.feed(cleaned.view_of()) { batch, mut inlines =>
+            process_md_batch(batch, mut inlines, mut stack, mut doc, mut seen_slugs, raw, base_off, editor_mode, fn_labels)
+        }
+        es.finish() { batch, mut inlines =>
+            process_md_batch(batch, mut inlines, mut stack, mut doc, mut seen_slugs, raw, base_off, editor_mode, fn_labels)
+        }
+    } else {
+        // Zero-copy fast path: feed body_slice directly into SIMD EventStream!
+        es.feed(body_slice) { batch, mut inlines =>
+            process_md_batch(batch, mut inlines, mut stack, mut doc, mut seen_slugs, raw, base_off, editor_mode, fn_labels)
+        }
+        es.finish() { batch, mut inlines =>
+            process_md_batch(batch, mut inlines, mut stack, mut doc, mut seen_slugs, raw, base_off, editor_mode, fn_labels)
+        }
+    }
+
+    // Append parsed footnote blocks at document end (matching mdeditor-rs)
+    if fn_defs.len() > 0u64 {
+        let empty_labels: Set<str> = Set.new<str>()
+        for def in move fn_defs {
+            let sub_doc = Document.empty()
+            let sub_stack: Vec<Container> = Vec.new<Container>()
+            let sub_slugs: Set<str> = Set.new<str>()
+            let sub_raw: [u8] = def.body
+            let sub_es = md.EventStream.new(.Gfm)
+            sub_es.feed(sub_raw) { batch, mut inlines =>
+                process_md_batch(batch, mut inlines, mut sub_stack, mut sub_doc, mut sub_slugs, sub_raw, 0u64, editor_mode, empty_labels)
+            }
+            sub_es.finish() { batch, mut inlines =>
+                process_md_batch(batch, mut inlines, mut sub_stack, mut sub_doc, mut sub_slugs, sub_raw, 0u64, editor_mode, empty_labels)
+            }
+            doc.blocks.push(.Footnote { label: move def.label, blocks: move sub_doc.blocks })
+            doc.starts.push(def.src_start)
+            doc.ends.push(def.src_end)
+            doc.children.push(Vec.new<u64>())
+        }
+    }
+    doc
+}
+
+pub fn parse(src: str) -> Document {
+    parse_internal(src, false, true)
+}
+
+pub fn parse_editor(src: str) -> Document {
+    parse_internal(src, true, true)
+}
+
+/// Inline Markdown delimiter span for live Preview editing (hiding/revealing markers).
+@derive(Copy, Eq, Hash, Show)
+pub enum EditKind {
+    Bold
+    Italic
+    Strike
+    Code
+    Link
+    HeadingPrefix
+    ListPrefix
+    QuotePrefix
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EditSpan {
+    pub start: u64
+    pub end: u64
+    pub open_len: u64
+    pub close_len: u64
+    pub kind: EditKind
+}
+
+/// Return true if a single line is a Markdown `---` dash thematic break (3+ dashes with optional spaces).
+pub fn is_dash_rule(line: str) -> bool {
+    let b: [u8] = line
+    let n = b.len()
+    let i: u64 = bom_len(line)
+    let sp: u64 = 0u64
+    while i < n && b[i] == ' ' && sp < 4u64 { i = i + 1u64; sp = sp + 1u64 }
+    if sp >= 4u64 { return false }
+    let dashes: u64 = 0u64
+    while i < n {
+        if b[i] == '-' { dashes = dashes + 1u64 }
+        else if b[i] != ' ' && b[i] != '\t' && b[i] != '\r' { return false }
+        i = i + 1u64
+    }
+    dashes >= 3u64
+}
+
+priv fn scan_edit_spans_range(src: str, start: u64, end: u64, mut out: Vec<EditSpan>) {
+    let b: [u8] = src
+    let i = start
+    while i < end {
+        let c = b[i]
+        if c == '\\' && i + 1u64 < end {
+            i = i + 2u64
+            continue
+        }
+        // Inline code `...` (multi-backtick aware; no nesting inside code)
+        if c == '`' {
+            let ticks: u64 = 0u64
+            while i + ticks < end && b[i + ticks] == '`' { ticks = ticks + 1u64 }
+            let j = i + ticks
+            let found: Option<u64> = .None
+            while j < end {
+                if b[j] == '`' {
+                    let ct: u64 = 0u64
+                    while j + ct < end && b[j + ct] == '`' { ct = ct + 1u64 }
+                    if ct == ticks { found = .Some(j); break }
+                    j = j + ct
+                    continue
+                }
+                j = j + 1u64
+            }
+            if found is .Some(end_pos) {
+                out.push(EditSpan { start: i, end: end_pos + ticks, open_len: ticks, close_len: ticks, kind: .Code })
+                i = end_pos + ticks
+                continue
+            }
+            i = i + ticks
+            continue
+        }
+        // Triple ***...*** or ___...___ (both Bold + Italic!)
+        if (c == '*' || c == '_') && i + 2u64 < end && b[i + 1u64] == c && b[i + 2u64] == c {
+            let j = i + 3u64
+            let found: Option<u64> = .None
+            while j + 2u64 < end {
+                if b[j] == '\\' { j = j + 2u64; continue }
+                if b[j] == c && b[j + 1u64] == c && b[j + 2u64] == c && j > i + 3u64 {
+                    found = .Some(j)
+                    break
+                }
+                j = j + 1u64
+            }
+            if found is .Some(end_pos) {
+                out.push(EditSpan { start: i, end: end_pos + 3u64, open_len: 2u64, close_len: 2u64, kind: .Bold })
+                out.push(EditSpan { start: i + 2u64, end: end_pos + 1u64, open_len: 1u64, close_len: 1u64, kind: .Italic })
+                scan_edit_spans_range(src, i + 3u64, end_pos, mut out)
+                i = end_pos + 3u64
+                continue
+            }
+        }
+        // Bold **...** or __...__ (recurses inside to find nested *italic* / `code` / links!)
+        if (c == '*' || c == '_') && i + 1u64 < end && b[i + 1u64] == c {
+            let j = i + 2u64
+            let found: Option<u64> = .None
+            while j + 1u64 < end {
+                if b[j] == '\\' { j = j + 2u64; continue }
+                if b[j] == c && b[j + 1u64] == c && j > i + 2u64 {
+                    // If followed by a 3rd same char (e.g. `**a *b***`), prefer matching the outer two at the end of run!
+                    if j + 2u64 < end && b[j + 2u64] == c {
+                        found = .Some(j + 1u64)
+                    } else {
+                        found = .Some(j)
+                    }
+                    break
+                }
+                j = j + 1u64
+            }
+            if found is .Some(end_pos) {
+                out.push(EditSpan { start: i, end: end_pos + 2u64, open_len: 2u64, close_len: 2u64, kind: .Bold })
+                scan_edit_spans_range(src, i + 2u64, end_pos, mut out)
+                i = end_pos + 2u64
+                continue
+            }
+        }
+        // Strikethrough ~~...~~ or single ~...~
+        if c == '~' {
+            let dlen: u64 = if i + 1u64 < end && b[i + 1u64] == '~' { 2u64 } else { 1u64 }
+            let j = i + dlen
+            let found: Option<u64> = .None
+            while j + dlen <= end {
+                if b[j] == '\\' { j = j + 2u64; continue }
+                if b[j] == '~' && (dlen == 1u64 || b[j + 1u64] == '~') && j > i + dlen {
+                    found = .Some(j)
+                    break
+                }
+                j = j + 1u64
+            }
+            if found is .Some(end_pos) {
+                out.push(EditSpan { start: i, end: end_pos + dlen, open_len: dlen, close_len: dlen, kind: .Strike })
+                scan_edit_spans_range(src, i + dlen, end_pos, mut out)
+                i = end_pos + dlen
+                continue
+            }
+        }
+        // Italic *...* or _..._
+        if c == '*' || c == '_' {
+            let j = i + 1u64
+            let found: Option<u64> = .None
+            while j < end {
+                if b[j] == '\\' { j = j + 2u64; continue }
+                if b[j] == c && j > i + 1u64 {
+                    found = .Some(j)
+                    break
+                }
+                j = j + 1u64
+            }
+            if found is .Some(end_pos) {
+                out.push(EditSpan { start: i, end: end_pos + 1u64, open_len: 1u64, close_len: 1u64, kind: .Italic })
+                scan_edit_spans_range(src, i + 1u64, end_pos, mut out)
+                i = end_pos + 1u64
+                continue
+            }
+        }
+        // Link [label](url) supporting nested brackets and balanced parens in URL
+        if c == '[' && (i == start || b[i - 1u64] != '!') {
+            let depth: u64 = 1u64
+            let j = i + 1u64
+            let close_br: Option<u64> = .None
+            while j < end {
+                if b[j] == '\\' { j = j + 2u64; continue }
+                if b[j] == '[' { depth = depth + 1u64 }
+                else if b[j] == ']' {
+                    depth = depth - 1u64
+                    if depth == 0u64 { close_br = .Some(j); break }
+                }
+                j = j + 1u64
+            }
+            if close_br is .Some(cb) && cb + 1u64 < end && b[cb + 1u64] == '(' {
+                let pdepth: u64 = 1u64
+                let k = cb + 2u64
+                let close_p: Option<u64> = .None
+                while k < end {
+                    if b[k] == '\\' { k = k + 2u64; continue }
+                    if b[k] == '(' { pdepth = pdepth + 1u64 }
+                    else if b[k] == ')' {
+                        pdepth = pdepth - 1u64
+                        if pdepth == 0u64 { close_p = .Some(k); break }
+                    }
+                    k = k + 1u64
+                }
+                if close_p is .Some(cp) {
+                    let close_len = (cp + 1u64) - cb
+                    out.push(EditSpan { start: i, end: cp + 1u64, open_len: 1u64, close_len, kind: .Link })
+                    scan_edit_spans_range(src, i + 1u64, cb, mut out)
+                    i = cp + 1u64
+                    continue
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Scan a single block/line of Markdown source for inline formatting spans (`**bold**`, `*italic*`,
+/// `~~strike~~`, `` `code` ``, `[text](url)`), including nested spans, so live Preview can hide delimiters.
+pub fn edit_spans(src: str) -> Vec<EditSpan> {
+    let out: Vec<EditSpan> = Vec.new<EditSpan>()
+    scan_edit_spans_range(src, 0u64, src.len(), mut out)
+    out
+}
+
+/// Source byte ranges (trimmed of padding spaces) for each cell in a Markdown pipe table row (BOM-safe).
+pub fn table_cells(row: str) -> Vec<ByteRange> {
+    let out: Vec<ByteRange> = Vec.new<ByteRange>()
+    let b: [u8] = row
+    let n = b.len()
+    let i: u64 = bom_len(row)
+    while i < n && (b[i] == ' ' || b[i] == '\t') { i = i + 1u64 }
+    if i < n && b[i] == '|' { i = i + 1u64 }
+    let end_limit = n
+    while end_limit > i && (b[end_limit - 1u64] == ' ' || b[end_limit - 1u64] == '\t' || b[end_limit - 1u64] == '\r' || b[end_limit - 1u64] == '\n') {
+        end_limit = end_limit - 1u64
+    }
+    if end_limit > i && b[end_limit - 1u64] == '|' && (end_limit < 2u64 || b[end_limit - 2u64] != '\\') {
+        end_limit = end_limit - 1u64
+    }
+    let cell_start = i
+    let p = i
+    while p <= end_limit {
+        let is_pipe = p < end_limit && b[p] == '|' && (p == 0u64 || b[p - 1u64] != '\\')
+        if p == end_limit || is_pipe {
+            let cs = cell_start
+            let ce = p
+            while cs < ce && (b[cs] == ' ' || b[cs] == '\t') { cs = cs + 1u64 }
+            while ce > cs && (b[ce - 1u64] == ' ' || b[ce - 1u64] == '\t') { ce = ce - 1u64 }
+            out.push(ByteRange { start: cs, end: ce })
+            cell_start = p + 1u64
+        }
+        p = p + 1u64
+    }
+    out
+}

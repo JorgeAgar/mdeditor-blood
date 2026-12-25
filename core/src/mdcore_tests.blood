@@ -1,0 +1,368 @@
+namespace mdcore
+
+test "cli parse args and ipc roundtrip" {
+    assert parse_args(["-h"]) is .Help
+    assert parse_args(["a.md", "--help"]) is .Help
+    assert parse_args(["-V"]) is .Version
+    match parse_args(["-n", "a.md", "dir/b.md"]) {
+        .Run { standalone, paths } => {
+            assert standalone
+            assert paths.len() == 2u64
+            assert paths[0u64] == "a.md"
+            assert paths[1u64] == "dir/b.md"
+        }
+        _ => assert false,
+    }
+    let paths: Vec<str> = ["/tmp/hello.md", "/tmp/world name.md"]
+    let encoded = encode_paths(paths.view_of())
+    assert encoded.is_some()
+    if encoded is .Some(msg) {
+        let bl = body_len(msg.view_of()[0u64..4u64])
+        assert bl == .Some(msg.len() - 4u64)
+        let decoded = decode_paths(msg.view_of()[4u64..msg.len()])
+        assert decoded == .Some(paths)
+    }
+    // Empty list raises window
+    let empty: Vec<str> = []
+    if encode_paths(empty.view_of()) is .Some(msg) {
+        assert msg.len() == 4u64
+        assert decode_paths(msg.view_of()[4u64..4u64]) == .Some(empty)
+    }
+}
+
+test "markdown parsing blocks inline math mermaid tables footnotes callouts" {
+    let sample = "---\ntitle: demo\n---\n\n# Hello World\n\n# Hello World\n\nParagraph with **bold**, *italic*, ~~strike~~, `code`, $$x^2 + \\alpha \\le \\beta$$, and [^n1].\n\n> [!NOTE]\n> Callout body\n\n- [x] done\n- [ ] todo\n\n| A | B |\n| :--- | ---: |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\n$$$$E = mc^2$$$$\n\n[^n1]: Footnote text\n"
+    let doc = parse_editor(sample)
+    assert doc.blocks.len() >= 9u64
+
+    // Deduplicated slugs
+    match doc.blocks[0u64] {
+        .Heading { level, slug, .. } => {
+            assert level == 1u8
+            assert slug == "hello-world"
+        }
+        _ => assert false,
+    }
+    match doc.blocks[1u64] {
+        .Heading { slug, .. } => assert slug == "hello-world-1",
+        _ => assert false,
+    }
+
+    // Inline math + footnote ref in paragraph
+    match doc.blocks[2u64] {
+        .Paragraph { text } => {
+            assert text.text.contains("x²")
+            assert text.text.contains("α")
+            assert text.text.contains("≤")
+            assert text.text.contains("β")
+            assert text.text.contains("[n1]")
+            assert text.links.len() == 1u64
+        }
+        _ => assert false,
+    }
+
+    // Callout
+    match doc.blocks[3u64] {
+        .Quote { callout, blocks } => {
+            assert callout == .Some(.Note)
+            assert blocks.len() == 1u64
+        }
+        _ => assert false,
+    }
+
+    // Task list
+    match doc.blocks[4u64] {
+        .List { items, .. } => {
+            assert items.len() == 2u64
+            assert items[0u64].checked == .Some(true)
+            assert items[1u64].checked == .Some(false)
+        }
+        _ => assert false,
+    }
+
+    // Table
+    match doc.blocks[5u64] {
+        .Table { aligns, header, rows } => {
+            assert aligns.len() == 2u64
+            assert aligns[0u64] == .Left
+            assert aligns[1u64] == .Right
+            assert header.len() == 2u64
+            assert rows.len() == 1u64
+        }
+        _ => assert false,
+    }
+
+    // Highlighted Rust code
+    match doc.blocks[6u64] {
+        .Code { lang, highlights, .. } => {
+            assert lang == "rust"
+            assert highlights.len() >= 2u64
+        }
+        _ => assert false,
+    }
+
+    // Mermaid & display Math & Footnote
+    assert doc.blocks[7u64] is .Mermaid { .. }
+    assert doc.blocks[8u64] is .Math { .. }
+    assert footnote_place(doc, "n1").is_some()
+    assert heading_place(doc, "hello-world-1").is_some()
+}
+
+test "setext dashes split in editor mode" {
+    let doc = parse_editor("Title\n---\n")
+    assert doc.blocks.len() == 2u64
+    assert doc.blocks[0u64] is .Paragraph { .. }
+    assert doc.blocks[1u64] is .Rule
+}
+
+test "syntax highlighter blood rust json diff" {
+    let bh = highlight("blood", "pub fn add(x: u64) -> u64 { x + 1u64 }")
+    assert bh.len() >= 4u64
+    assert bh[0u64].tok == .Keyword
+    let dh = highlight("diff", "--- a\n+++ b\n+added\n-removed")
+    assert dh.len() == 4u64
+    assert dh[2u64].tok == .Inserted
+    assert dh[3u64].tok == .Deleted
+}
+
+test "rows virtualization and content remap" {
+    let doc1 = parse("# Top\n\nAlpha\n\nBeta\n")
+    let doc2 = parse("# Top\n\nInserted\n\nAlpha\n\nBeta\n")
+    let r1 = Rows.from_document(doc1)
+    let r2 = Rows.from_document(doc2)
+    let (new_row, exact) = remap_row(doc1, r1, doc2, r2, 2u64)
+    assert exact
+    assert new_row == 3u64
+}
+
+test "buffer edit undo redo coalesce" {
+    let buf = Buffer.from_text("hello world")
+    assert !buf.is_dirty()
+    let c1 = buf.edit(5u64, 5u64, "!", 5u64, true)
+    let c2 = buf.edit(6u64, 6u64, "?", 6u64, true)
+    assert c1 == 6u64
+    assert c2 == 7u64
+    assert buf.text == "hello!? world"
+    assert buf.is_dirty()
+    assert buf.undo_stack.len() == 1u64
+    let u = buf.undo()
+    assert u == .Some(5u64)
+    assert buf.text == "hello world"
+    let r = buf.redo()
+    assert r == .Some(7u64)
+    assert buf.text == "hello!? world"
+}
+
+test "commands wrap list continuation and checkbox" {
+    let buf = Buffer.from_text("hello")
+    let r1 = cmd_toggle_wrap(mut buf, 0u64, 5u64, "**")
+    assert buf.text == "**hello**"
+    assert r1.anchor == 2u64
+    assert r1.head == 7u64
+    let _ = cmd_toggle_wrap(mut buf, r1.anchor, r1.head, "**")
+    assert buf.text == "hello"
+
+    let b2 = Buffer.from_text("- [ ] task one")
+    let r2 = cmd_enter(mut b2, 14u64, 14u64, false, false)
+    assert b2.text == "- [ ] task one\n- [ ] "
+    let _ = cmd_enter(mut b2, r2.head, r2.head, false, false)
+    // Rust parity: empty list item after content exits with blank separator so next paragraph isn't lazy continuation
+    assert b2.text == "- [ ] task one\n\n"
+    assert cmd_toggle_checkbox(mut b2, 0u64)
+    assert b2.text.starts_with("- [x] task one")
+    // Combined bold + italic toggle parity
+    let b3 = Buffer.from_text("**hello**")
+    let r3 = cmd_toggle_wrap(mut b3, 2u64, 7u64, "*")
+    assert b3.text == "***hello***"
+    let _ = cmd_toggle_wrap(mut b3, r3.anchor, r3.head, "*")
+    assert b3.text == "**hello**"
+    // Ctrl+K wraps as [sel](|)
+    let b4 = Buffer.from_text("docs")
+    let r4 = cmd_insert_link(mut b4, 0u64, 4u64)
+    assert b4.text == "[docs]()"
+    assert r4.anchor == 7u64 && r4.head == 7u64
+}
+
+test "live inline display text hides and reveals delimiters" {
+    let src = "Hello **bold** world"
+    // Caret at 0 (outside **bold**): delimiters hidden
+    let dt0 = build_display_text(src, 0u64, 0u64)
+    assert dt0.display == "Hello bold world"
+    assert dt0.src_to_disp(8u64) == 6u64
+    assert dt0.disp_to_src(6u64) == 8u64
+    // Caret inside **bold** at 9: delimiters revealed
+    let dt1 = build_display_text(src, 9u64, 9u64)
+    assert dt1.display == "Hello **bold** world"
+}
+
+test "table edit grid copy paste reorder" {
+    let buf = Buffer.from_text("| A | B |\n| --- | --- |\n| 1 | 2 |\n")
+    let tbl_opt = parse_editable_table(buf, 0u64, buf.text.len())
+    assert tbl_opt.is_some()
+    if tbl_opt is .Some(tbl) {
+        tbl.insert_row(tbl.rows.len())
+        assert tbl.rows.len() == 3u64
+        tbl.paste_at(2u64, 0u64, "x\ty")
+        assert tbl.rows[2u64][0u64] == "x"
+        assert tbl.rows[2u64][1u64] == "y"
+        tbl.move_col(0u64, 1u64)
+        assert tbl.rows[0u64][0u64] == "B"
+        assert tbl.rows[0u64][1u64] == "A"
+    }
+}
+
+test "vim motions operators visual block and ex commands" {
+    let v = VimState.new()
+    let buf = Buffer.from_text("one two\nthree four\n")
+    let caret: u64 = 0u64
+    let yank = ""
+    // Clean Normal Escape returns .None (allows exiting Live Preview)
+    assert vim_handle_key(mut v, mut buf, mut caret, mut yank, "Escape", "", false) is .None
+    let _ = vim_handle_key(mut v, mut buf, mut caret, mut yank, "w", "w", false)
+    assert caret == 4u64
+    // `cw` keeps trailing whitespace
+    let b_cw = Buffer.from_text("one two")
+    let c_cw: u64 = 0u64
+    let y_cw = ""
+    let v_cw = VimState.new()
+    let _ = vim_handle_key(mut v_cw, mut b_cw, mut c_cw, mut y_cw, "c", "c", false)
+    let _ = vim_handle_key(mut v_cw, mut b_cw, mut c_cw, mut y_cw, "w", "w", false)
+    assert b_cw.text == " two"
+    // `dd` + `u`
+    let _ = vim_handle_key(mut v, mut buf, mut caret, mut yank, "d", "d", false)
+    let _ = vim_handle_key(mut v, mut buf, mut caret, mut yank, "d", "d", false)
+    assert buf.text == "three four\n"
+    assert yank == "one two\n"
+    let _ = vim_handle_key(mut v, mut buf, mut caret, mut yank, "u", "u", false)
+    assert buf.text == "one two\nthree four\n"
+    assert !buf.is_dirty()
+    // Visual Block `Ctrl+V` column uppercase `U`
+    let vb = Buffer.from_text("abc\ndef\n")
+    let vc: u64 = 0u64
+    let vy = ""
+    let vs = VimState.new()
+    let _ = vim_handle_key(mut vs, mut vb, mut vc, mut vy, "v", "", true)
+    let _ = vim_handle_key(mut vs, mut vb, mut vc, mut vy, "j", "j", false)
+    let _ = vim_handle_key(mut vs, mut vb, mut vc, mut vy, "U", "U", false)
+    assert vb.text == "Abc\nDef\n"
+}
+
+test "completion detection and settings json roundtrip" {
+    let trig = detect_image_completion("see ![logo](assets/ic", 21u64)
+    assert trig.is_some()
+    if trig is .Some(t) {
+        assert t.dir_rel == "assets/"
+        assert t.filter == "ic"
+    }
+    assert encode_image_path("my pic.png") == "my%20pic.png"
+
+    let p = Preferences.default()
+    p.theme = .Dark
+    p.zoom = 120i64
+    p.tab_title_limit = 40u64
+    p.vim_mode = true
+    p.ui_font = .Some("Inter")
+    let j = p.to_json()
+    // Verify Rust-compatible `"vim"` JSON key
+    assert j.contains("\"vim\": true")
+    let p2 = Preferences.from_json(j)
+    assert p2.theme == .Dark
+    assert p2.zoom == 120i64
+    assert p2.tab_title_limit == 40u64
+    assert p2.vim_mode
+    assert p2.ui_font == .Some("Inter")
+    // Verify Vim Ctrl+R guard
+    assert validate_keybind(p2, "ctrl-e", "ctrl-r").is_some()
+    assert format_stroke_label("ctrl-shift-s") == "Ctrl+Shift+S"
+}
+
+test "math.tex and all 13 mermaid diagram types succeed" {
+    let mb = layout_display_math("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", 18.0f32)
+    assert mb.is_some()
+
+    let diagrams: [str; 14] = [
+        "flowchart TD\n  A[Start] --> B{Is it?}\n  B -->|Yes| C[OK]\n  B -->|No| D[End]\n  C --> D",
+        "graph LR; A-->B; B-->C; C-->A",
+        "sequenceDiagram\n  participant A as Alice\n  participant B as Bob\n  A->>B: Hello Bob\n  B-->>A: Hi Alice\n  Note over A,B: A note\n  loop Every minute\n    A->>B: ping\n  end",
+        "classDiagram\n  class Animal {\n    +String name\n    +eat() void\n  }\n  class Dog\n  Animal <|-- Dog\n  Dog : +bark()",
+        "stateDiagram-v2\n  [*] --> Still\n  Still --> Moving\n  Moving --> Still\n  Moving --> Crash\n  Crash --> [*]",
+        "erDiagram\n  CUSTOMER ||--o{ ORDER : places\n  ORDER ||--|{ LINE-ITEM : contains\n  CUSTOMER {\n    string name\n    int id\n  }",
+        "gantt\n  title A Gantt Diagram\n  dateFormat YYYY-MM-DD\n  section Section\n  A task :a1, 2024-01-01, 30d\n  Another task :after a1, 20d",
+        "pie title Pets\n  \"Dogs\" : 386\n  \"Cats\" : 85\n  \"Rats\" : 15",
+        "mindmap\n  root((mindmap))\n    Origins\n      Long history\n    Research\n      On effectiveness\n    Tools\n      Pen and paper",
+        "journey\n  title My working day\n  section Go to work\n    Make tea: 5: Me\n    Go upstairs: 3: Me\n    Do work: 1: Me, Cat",
+        "gitGraph\n  commit\n  branch develop\n  checkout develop\n  commit\n  checkout main\n  merge develop",
+        "timeline\n  title History\n  2002 : LinkedIn\n  2004 : Facebook : Google\n  2005 : YouTube",
+        "quadrantChart\n  title Reach\n  x-axis Low Reach --> High Reach\n  y-axis Low Engagement --> High Engagement\n  quadrant-1 Expand\n  quadrant-2 Promote\n  quadrant-3 Re-evaluate\n  quadrant-4 Improve\n  Campaign A: [0.3, 0.6]\n  Campaign B: [0.45, 0.23]",
+        "flowchart LR\n  A[Café → naïve] --> B[日本語]\n  B --> C[\"Quotes & <amp>\"]",
+    ]
+    for src in diagrams {
+        let d_dark = layout_mermaid_diagram(src, true)
+        assert d_dark.is_some()
+        if d_dark is .Some(mr) {
+            assert mr.width > 40.0
+            assert mr.height > 40.0
+            assert mr.cmds.len() > 0u64
+        }
+        let d_light = layout_mermaid_diagram(src, false)
+        assert d_light.is_some()
+    }
+    assert layout_mermaid_diagram("", true).is_none()
+    assert layout_mermaid_diagram("notADiagramType\nfoo bar", true).is_none()
+}
+
+test "scroll motion wheel glide and touchpad fling inertia" {
+    // 1. Mouse wheel 90ms glide: 25% immediate carry + 75% cubic ease-out
+    let m = ScrollMotion.idle()
+    m.wheel(96.0, 0.0)
+    assert m.is_active()
+    let s0 = m.advance(0.0)
+    assert s0 > 23.0 && s0 < 25.0
+    let s1 = m.advance(45.0)
+    assert s1 > 50.0
+    let s2 = m.advance(90.0)
+    assert (s0 + s1 + s2) > 95.5 && (s0 + s1 + s2) < 96.5
+    assert !m.is_active()
+
+    // 2. Touchpad swipe + lift starts exponential fling!
+    let t = ScrollMotion.idle()
+    t.touchpad(30.0, 100.0)
+    t.touchpad(30.0, 116.0)
+    t.touchpad(30.0, 132.0)
+    t.end_touchpad(140.0)
+    assert t.is_active()
+    assert t.is_fling()
+    let moved: f64 = 0.0
+    let now: f64 = 148.0
+    while t.is_active() && now < 4000.0 {
+        moved = moved + t.advance(now)
+        now = now + 16.0
+    }
+    // 60px over 32ms = 1875 px/s -> fling travels ~650px over ~1.6s!
+    assert moved > 400.0 && moved < 900.0
+    assert !t.is_active()
+
+    // 3. Stopping fingers for >100ms before lift stops dead (no fling)
+    let dead = ScrollMotion.idle()
+    dead.touchpad(40.0, 100.0)
+    dead.touchpad(40.0, 116.0)
+    dead.end_touchpad(300.0)
+    assert !dead.is_active()
+}
+
+test "inline math protects underscores and asterisks from markdown emphasis" {
+    let doc = parse("Check $$\\alpha_i \\le \\beta_{ij}$$, $$a * b + c * d$$, `$$x_1$$`, and $$5 and $$10.")
+    assert doc.blocks.len() == 1u64
+    match doc.blocks[0u64] {
+        .Paragraph { text } => {
+            assert text.text.contains("αᵢ")
+            assert text.text.contains("≤")
+            assert text.text.contains("βᵢⱼ")
+            assert !text.text.contains("\\alpha")
+            assert !text.text.contains("$$a")
+            assert text.text.contains("$$x_1$$")
+            assert text.text.contains("$$5 and $$10")
+        }
+        _ => assert false,
+    }
+}

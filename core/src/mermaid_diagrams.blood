@@ -81,38 +81,27 @@ priv fn with_alpha(rgba: u32, a: u32) -> u32 {
     (rgba & 0xffffff00u32) | (a & 0xffu32)
 }
 
-priv fn rgba_to_color(rgba: u32) -> color.Rgba {
-    let r = ((rgba >> 24u32) & 0xffu32).to_f32() / 255.0f32
-    let g = ((rgba >> 16u32) & 0xffu32).to_f32() / 255.0f32
-    let b = ((rgba >> 8u32) & 0xffu32).to_f32() / 255.0f32
-    let a = (rgba & 0xffu32).to_f32() / 255.0f32
-    color.Rgba { r, g, b, a }
-}
-
 priv fn styled_mermaid_style(dark: bool) -> mermaid.Style {
     let p = diagram_palette(dark)
     let base = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
     mermaid.Style {
-        text: rgba_to_color(p.fg),
-        muted: rgba_to_color(p.muted),
-        surface: rgba_to_color(p.surface),
-        surface_border: rgba_to_color(p.border),
-        node_fill: rgba_to_color(p.surface),
-        node_border: rgba_to_color(p.accent),
-        line: rgba_to_color(p.line),
-        cluster_fill: rgba_to_color(p.surface_alt),
-        cluster_border: rgba_to_color(p.border),
-        label_bg: rgba_to_color(p.bg),
+        text: color.from_rgba_u32(p.fg),
+        muted: color.from_rgba_u32(p.muted),
+        surface: color.from_rgba_u32(p.surface),
+        surface_border: color.from_rgba_u32(p.border),
+        node_fill: color.from_rgba_u32(p.surface),
+        node_border: color.from_rgba_u32(p.accent),
+        line: color.from_rgba_u32(p.line),
+        cluster_fill: color.from_rgba_u32(p.surface_alt),
+        cluster_border: color.from_rgba_u32(p.border),
+        label_bg: color.from_rgba_u32(p.bg),
+        font_pt: 15.0f32,
+        edge_font_pt: 13.0f32,
+        rank_spacing: 58.0f32,
+        min_node_w: 96.0f32,
+        min_node_h: 44.0f32,
         ..base
     }
-}
-
-priv fn pack_color_rgba(c: color.Rgba) -> u32 {
-    let r = std.num.clamp((c.r * 255.0f32).to_i64(), 0i64, 255i64).to_u32()
-    let g = std.num.clamp((c.g * 255.0f32).to_i64(), 0i64, 255i64).to_u32()
-    let b = std.num.clamp((c.b * 255.0f32).to_i64(), 0i64, 255i64).to_u32()
-    let a = std.num.clamp((c.a * 255.0f32).to_i64(), 0i64, 255i64).to_u32()
-    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
 }
 
 priv fn est_text_w(s: str, font_size: f64) -> f64 {
@@ -363,28 +352,8 @@ priv fn split_outside_quotes(line: str, sep: u8) -> Vec<str> {
 }
 
 // ============================================================================
-// 1. Flowchart / Graph (Preprocess + Blood's built-in Sugiyama `mermaid` + fallback)
+// 1. Flowchart / Graph (Blood's built-in Sugiyama `mermaid` + fallback)
 // ============================================================================
-
-priv fn preprocess_flowchart(src: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(src.len() + 32u64)
-    let lines = strip_mermaid_comments_and_directives(src)
-    for raw_line in lines {
-        // Expand semicolon-separated statements (`graph LR; A-->B; B-->C`) outside quotes
-        let stmts = split_outside_quotes(raw_line, ';')
-        for stmt in stmts {
-            let low = ascii_lower_str(stmt)
-            // Skip styling/interaction directives unsupported by basic parser
-            if low.starts_with("style ") || low.starts_with("classdef ") || low.starts_with("class ")
-                || low.starts_with("linkstyle ") || low.starts_with("click ") {
-                continue
-            }
-            out.push_str(stmt)
-            out.push_byte('\n')
-        }
-    }
-    std.bytes.Bytes.into_str(move out) ?? src.clone()
-}
 
 priv fn scene_to_render(sc: mermaid.Scene) -> MermaidRender {
     let cmds: Vec<DiagramCmd> = Vec.with_capacity<DiagramCmd>(sc.fills.len() + sc.strokes.len() + sc.labels.len())
@@ -393,11 +362,11 @@ priv fn scene_to_render(sc: mermaid.Scene) -> MermaidRender {
             .Rect { x, y, w, h, radius, color: col, .. } => {
                 cmds.push(.FillRect {
                     x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64(),
-                    r: radius.to_f64(), rgba: pack_color_rgba(col),
+                    r: radius.to_f64(), rgba: color.to_rgba_u32(col),
                 })
             }
             .Tris { from, len, color: col, .. } => {
-                let rgba = pack_color_rgba(col)
+                let rgba = color.to_rgba_u32(col)
                 let start = from.to_u64()
                 let end = start + len.to_u64()
                 for ti in start..end {
@@ -415,7 +384,7 @@ priv fn scene_to_render(sc: mermaid.Scene) -> MermaidRender {
         }
     }
     for st in sc.strokes {
-        let rgba = pack_color_rgba(st.color)
+        let rgba = color.to_rgba_u32(st.color)
         let lw = st.width.to_f64()
         let dash = st.dash_period.to_f64()
         match st.kind {
@@ -440,9 +409,9 @@ priv fn scene_to_render(sc: mermaid.Scene) -> MermaidRender {
     for lb in sc.labels {
         let align: u8 = match lb.align { .Left => 0u8, .Center => 1u8, .Right => 2u8 }
         cmds.push(.Text {
-            x: lb.x.to_f64(), y: lb.y.to_f64(), w: lb.w.to_f64() + 4.0,
+            x: lb.x.to_f64() - align.to_f64() * 4.0, y: lb.y.to_f64(), w: lb.w.to_f64() + 8.0,
             text: lb.text.clone(), size: lb.font.size_pt.to_f64(),
-            mono: lb.font.mono, bold: false, align, rgba: pack_color_rgba(lb.color),
+            mono: lb.font.mono, bold: lb.font.weight >= 600u16, align, rgba: color.to_rgba_u32(lb.color),
         })
     }
     MermaidRender { width: sc.width.to_f64(), height: sc.height.to_f64(), cmds }
@@ -882,11 +851,28 @@ priv fn render_sequence_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRe
     let pad_x = 28.0
     let pad_y = 20.0
     let box_h = 34.0
-    let col_gap = 64.0
+    // Reserve enough space between lifelines for numbered messages in either direction.
+    let spacing = Vec.new<f64>()
+    for _ in parts { spacing.push(0.0) }
+    for item in items {
+        if item is .Msg { from, to, label, .. } && from != to {
+            let lo = if from < to { from } else { to }
+            let hi = if from < to { to } else { from }
+            let step = (est_text_w(label, 12.0) + 18.0) / (hi - lo).to_f64()
+            for i in lo..hi {
+                if step > spacing[i] { spacing[i] = step }
+            }
+        }
+    }
+    let col_gap = 48.0
     let cur_x = pad_x
     for i in 0u64..parts.len() {
         let tw = est_text_w(parts[i].label, 13.0) + 28.0
         parts[i].w = if tw > 100.0 { tw } else { 100.0 }
+        if i > 0u64 {
+            let min_x = parts[i - 1u64].cx + spacing[i - 1u64] - parts[i].w * 0.5
+            if min_x > cur_x { cur_x = min_x }
+        }
         parts[i].cx = cur_x + parts[i].w * 0.5
         cur_x = cur_x + parts[i].w + col_gap
     }
@@ -975,19 +961,19 @@ priv fn render_sequence_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRe
                 cur_y = cur_y + 28.0
             }
             .BlockElse { label } => {
-                let bx = pad_x - 10.0
-                let bw = total_w - (pad_x - 10.0) * 2.0
+                let bx = pad_x - 10.0 + std.num.clamp(block_stack.len().to_f64() - 1.0, 0.0, 8.0) * 6.0
+                let bw = total_w - bx * 2.0
                 fg_cmds.push(.Line { x0: bx, y0: cur_y, x1: bx + bw, y1: cur_y, lw: 1.2, rgba: p.border, dash: 4.0 })
                 if !label.is_empty() {
-                    fg_cmds.push(.Text { x: bx + 8.0, y: cur_y + 3.0, w: bw - 16.0, text: "[${label}]", size: 11.5, mono: false, bold: true, align: 0u8, rgba: p.muted })
+                    fg_cmds.push(.Text { x: bx + 8.0, y: cur_y + 3.0, w: bw - 16.0, text: "[${label}]", size: 11.5, mono: false, bold: true, align: 1u8, rgba: p.fg })
                 }
-                cur_y = cur_y + 22.0
+                cur_y = cur_y + 28.0
             }
             .BlockEnd => {
                 let top_opt: Option<(f64, str, str)> = try { .Some(block_stack.pop()?) } catch { _ => .None }
                 if top_opt is .Some(blk) {
-                    let bx = pad_x - 10.0
-                    let bw = total_w - (pad_x - 10.0) * 2.0
+                    let bx = pad_x - 10.0 + std.num.clamp(block_stack.len().to_f64(), 0.0, 8.0) * 6.0
+                    let bw = total_w - bx * 2.0
                     let bh = (cur_y - blk.0) + 6.0
                     cmds.push(.FillRect { x: bx, y: blk.0, w: bw, h: bh, r: 4.0, rgba: with_alpha(p.accent, 0x10u32) })
                     cmds.push(.StrokeRect { x: bx, y: blk.0, w: bw, h: bh, r: 4.0, lw: 1.2, rgba: p.border })
@@ -995,7 +981,7 @@ priv fn render_sequence_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRe
                     cmds.push(.FillRect { x: bx, y: blk.0, w: tag_w, h: 20.0, r: 3.0, rgba: p.header })
                     cmds.push(.Text { x: bx + 4.0, y: blk.0 + 3.0, w: tag_w - 8.0, text: blk.1.clone(), size: 11.0, mono: false, bold: true, align: 1u8, rgba: p.fg })
                     if !blk.2.is_empty() {
-                        cmds.push(.Text { x: bx + tag_w + 8.0, y: blk.0 + 3.0, w: bw - tag_w - 16.0, text: "[${blk.2}]", size: 11.5, mono: false, bold: false, align: 0u8, rgba: p.muted })
+                        fg_cmds.push(.Text { x: bx + tag_w, y: blk.0 + 3.0, w: bw - tag_w * 2.0, text: "[${blk.2}]", size: 11.5, mono: false, bold: true, align: 1u8, rgba: p.fg })
                     }
                     cur_y = cur_y + 18.0
                 }
@@ -1462,8 +1448,8 @@ priv fn render_states(lines: Vec<str>, dark: bool, depth: u64) -> Option<Mermaid
     }
 
     let pad = 26.0
-    let gap_main = 48.0
-    let gap_cross = 36.0
+    let gap_main = 60.0
+    let gap_cross = 64.0
     let total_w = 240.0
     let total_h = pad * 2.0
 
@@ -1514,7 +1500,7 @@ priv fn render_states(lines: Vec<str>, dark: bool, depth: u64) -> Option<Mermaid
             for i in 0u64..n {
                 if nodes[i].layer == ly {
                     nodes[i].x = cur_x
-                    nodes[i].y = cur_y + (row_h - nodes[i].h) * 0.5
+                    nodes[i].y = cur_y
                     cur_x = cur_x + nodes[i].w + gap_cross
                 }
             }
@@ -1528,6 +1514,20 @@ priv fn render_states(lines: Vec<str>, dark: bool, depth: u64) -> Option<Mermaid
         let a = nodes[e.from]
         let b = nodes[e.to]
         let is_back = if horizontal { b.x <= a.x } else { b.y <= a.y }
+        // A terminal transition can skip entire rows of states. Route it outside them.
+        if !horizontal && e.label.is_empty() && b.kind == 2u8 && b.layer > a.layer + 1u64 {
+            let right = a.x + a.w * 0.5 >= total_w * 0.5
+            let x0 = if right { a.x + a.w } else { a.x }
+            let y0 = a.y + a.h * 0.5
+            let x1 = if right { b.x + b.w } else { b.x }
+            let y1 = b.y + b.h * 0.5
+            let side = if right { total_w - pad } else { pad }
+            cmds.push(.Line { x0, y0, x1: side, y1: y0, lw: 1.5, rgba: p.line, dash: 0.0 })
+            cmds.push(.Line { x0: side, y0, x1: side, y1, lw: 1.5, rgba: p.line, dash: 0.0 })
+            cmds.push(.Line { x0: side, y0: y1, x1, y1, lw: 1.5, rgba: p.line, dash: 0.0 })
+            push_arrow_head(mut cmds, side, y1, x1, y1, 8.0, p.line)
+            continue
+        }
         if is_back {
             let x0 = a.x + a.w
             let y0 = a.y + a.h * 0.5
@@ -1547,8 +1547,8 @@ priv fn render_states(lines: Vec<str>, dark: bool, depth: u64) -> Option<Mermaid
             push_arrow_head(mut cmds, x0, y0, x1, y1, 8.0, p.line)
             if !e.label.is_empty() {
                 let lw_lbl = est_text_w(e.label, 11.5) + 18.0
-                let mx = (x0 + x1) * 0.5
-                let my = (y0 + y1) * 0.5
+                let mx = x0 + (x1 - x0) * 0.72
+                let my = y0 + (y1 - y0) * 0.72
                 cmds.push(.FillRect { x: mx - lw_lbl * 0.5, y: my - 9.0, w: lw_lbl, h: 18.0, r: 3.0, rgba: p.bg })
                 cmds.push(.Text { x: mx - lw_lbl * 0.5, y: my - 8.0, w: lw_lbl, text: e.label.clone(), size: 11.5, mono: false, bold: false, align: 1u8, rgba: p.muted })
             }
@@ -1583,7 +1583,8 @@ priv fn render_states(lines: Vec<str>, dark: bool, depth: u64) -> Option<Mermaid
 
 priv struct ErEntity {
     name: str
-    attrs: Vec<str>
+    attrs: Vec<Vec<str>>
+    widths: Vec<f64>
     x: f64
     y: f64
     w: f64
@@ -1604,8 +1605,29 @@ priv fn er_upsert(mut ents: Vec<ErEntity>, mut map: Map<str, u64>, name: str) ->
     if map_get_u64(map, k) is .Some(i) { return i }
     let i = ents.len()
     map.insert(k.clone(), i)
-    ents.push(ErEntity { name: k, attrs: Vec.new<str>(), x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    ents.push(ErEntity { name: k, attrs: Vec.new<Vec<str>>(), widths: Vec.new<f64>(), x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
     i
+}
+
+// Draw both ends in local coordinates so cardinalities survive sloped connections.
+priv fn er_marker(mut cmds: Vec<DiagramCmd>, card: str, x: f64, y: f64, dx: f64, dy: f64, p: DiagramPalette) {
+    if card.is_empty() { return }
+    let many = card.contains("{") || card.contains("}")
+    for side in [-1.0f64, 1.0f64] {
+        let d = if many { 0.0 } else { 6.0 }
+        let base = if many { 12.0 } else { d }
+        cmds.push(.Line { x0: x + base * dx, y0: y + base * dy,
+            x1: x + d * dx - side * 6.0 * dy, y1: y + d * dy + side * 6.0 * dx,
+            lw: 1.5, rgba: p.line, dash: 0.0 })
+    }
+    let cx = x + 16.0 * dx
+    let cy = y + 16.0 * dy
+    if card.contains("o") {
+        cmds.push(.FillCircle { cx, cy, rx: 4.0, ry: 4.0, rgba: p.bg })
+        cmds.push(.StrokeCircle { cx, cy, rx: 4.0, ry: 4.0, lw: 1.4, rgba: p.line, dash: 0.0 })
+    } else {
+        cmds.push(.Line { x0: cx - 6.0 * dy, y0: cy + 6.0 * dx, x1: cx + 6.0 * dy, y1: cy - 6.0 * dx, lw: 1.5, rgba: p.line, dash: 0.0 })
+    }
 }
 
 priv fn render_er_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> {
@@ -1620,7 +1642,7 @@ priv fn render_er_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> 
         if line.is_empty() { continue }
         if cur_ent is .Some(ei) {
             if line == "}" { cur_ent = .None }
-            else { ents[ei].attrs.push(line) }
+            else { ents[ei].attrs.push(split_outside_quotes(line, ' ')) }
             continue
         }
         if line.ends_with("{") {
@@ -1665,86 +1687,122 @@ priv fn render_er_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> 
 
     if ents.is_empty() { return .None }
     let pad = 26.0
-    let gap_x = 84.0
-    let gap_y = 68.0
+    let gap_x = 116.0
+    let gap_y = 100.0
     for i in 0u64..ents.len() {
         let w = est_text_w(ents[i].name, 13.0) + 36.0
-        for a in ents[i].attrs {
-            // Monospace glyphs are wider than proportional (~0.68x font_size)
-            let aw = a.len().to_f64() * 11.5 * 0.68 + 28.0
-            if aw > w { w = aw }
+        let widths = Vec.new<f64>()
+        for fields in ents[i].attrs {
+            for col in 0u64..fields.len() {
+                if col == widths.len() { widths.push(0.0) }
+                let field_w = est_text_w(fields[col], 13.0) + 18.0
+                if field_w > widths[col] { widths[col] = field_w }
+            }
         }
-        ents[i].w = if w > 136.0 { w } else { 136.0 }
-        ents[i].h = 30.0 + (if ents[i].attrs.is_empty() { 10.0 } else { ents[i].attrs.len().to_f64() * 21.0 + 10.0 })
+        let body_w = 0.0f64
+        for width in widths { body_w = body_w + width }
+        if body_w > w { w = body_w }
+        if w < 136.0 { w = 136.0 }
+        if !widths.is_empty() {
+            let extra = (w - body_w) / widths.len().to_f64()
+            for width in mut widths { width = width + extra }
+        }
+        ents[i].widths = move widths
+        ents[i].w = w
+        ents[i].h = if ents[i].attrs.is_empty() { 30.0 } else { 28.0 + ents[i].attrs.len().to_f64() * 26.0 }
     }
 
-    // 2-row balanced grid when > 3 entities so wide schemas never shrink or collide!
-    let cols_per_row: u64 = if ents.len() <= 3u64 { ents.len() } else { (ents.len() + 1u64) / 2u64 }
+    // Work up from leaves so parents sit directly above their related tables.
+    // Keep a compact grid for cyclic or disconnected schemas without a hierarchy.
+    let ranks = Vec.new<u64>()
+    let remaining = Vec.new<u64>()
+    let queue = Vec.new<u64>()
+    for _ in ents { ranks.push(0u64); remaining.push(0u64) }
+    for r in rels { remaining[r.from] = remaining[r.from] + 1u64 }
+    for i in 0u64..ents.len() { if remaining[i] == 0u64 { queue.push(i) } }
+    let last = 0u64
+    let head = 0u64
+    while head < queue.len() {
+        let child = queue[head]
+        head = head + 1u64
+        for r in rels {
+            if r.to != child { continue }
+            remaining[r.from] = remaining[r.from] - 1u64
+            if ranks[r.from] <= ranks[child] { ranks[r.from] = ranks[child] + 1u64 }
+            if ranks[r.from] > last { last = ranks[r.from] }
+            if remaining[r.from] == 0u64 { queue.push(r.from) }
+        }
+    }
+    if queue.len() != ents.len() || rels.is_empty() {
+        let cols = if ents.len() <= 3u64 { ents.len() } else { (ents.len() + 1u64) / 2u64 }
+        last = (ents.len() - 1u64) / cols
+        queue = Vec.new<u64>()
+        for i in 0u64..ents.len() {
+            ranks[i] = last - i / cols
+            queue.push(i)
+        }
+    }
     let total_w = pad * 2.0
-    let cur_y = pad
-    let idx: u64 = 0u64
-    while idx < ents.len() {
+    let bottom = 0.0
+    for row in 0u64..(last + 1u64) {
         let cur_x = pad
-        let row_h = 44.0
-        let c: u64 = 0u64
-        while c < cols_per_row && idx < ents.len() {
-            ents[idx].x = cur_x
-            ents[idx].y = cur_y
-            if ents[idx].h > row_h { row_h = ents[idx].h }
-            cur_x = cur_x + ents[idx].w + gap_x
-            idx = idx + 1u64
-            c = c + 1u64
+        let row_h = 0.0
+        for i in queue {
+            if ranks[i] == row && ents[i].h > row_h { row_h = ents[i].h }
+        }
+        for i in queue {
+            if ranks[i] != row { continue }
+            let center = 0.0
+            let count = 0.0f64
+            for r in rels {
+                if r.from == i && ranks[r.to] + 1u64 == row {
+                    center = center + ents[r.to].x + ents[r.to].w * 0.5
+                    count = count + 1.0
+                }
+            }
+            if count > 0.0 {
+                let desired = center / count - ents[i].w * 0.5
+                if desired > cur_x { cur_x = desired }
+            }
+            ents[i].x = cur_x
+            ents[i].y = bottom + row_h
+            cur_x = cur_x + ents[i].w + gap_x
         }
         if cur_x - gap_x + pad > total_w { total_w = cur_x - gap_x + pad }
-        cur_y = cur_y + row_h + gap_y
+        bottom = bottom + row_h + gap_y
     }
-    let total_h = cur_y - gap_y + pad + 12.0
+    let total_h = bottom - gap_y + pad * 2.0
+    for ent in mut ents { ent.y = total_h - pad - ent.y }
 
     let cmds: Vec<DiagramCmd> = Vec.new<DiagramCmd>()
-    for ri in 0u64..rels.len() {
-        let r = rels[ri]
+    for r in rels {
         let a = ents[r.from]
         let b = ents[r.to]
-        let same_row = (a.y - b.y) > -5.0 && (a.y - b.y) < 5.0
+        let same_row = ranks[r.from] == ranks[r.to]
         let (x0, y0, x1, y1) = if same_row {
             if a.x < b.x { (a.x + a.w, a.y + 24.0, b.x, b.y + 24.0) }
             else { (a.x, a.y + 24.0, b.x + b.w, b.y + 24.0) }
-        } else if a.y < b.y {
-            (a.x + a.w * 0.5, a.y + a.h, b.x + b.w * 0.5, b.y)
         } else {
-            (a.x + a.w * 0.5, a.y, b.x + b.w * 0.5, b.y + b.h)
+            // Offset ports toward the other table, leaving room for both markers.
+            let ax = a.x + a.w * 0.5
+            let bx = b.x + b.w * 0.5
+            let shift = std.num.clamp((bx - ax) * 0.25, -48.0, 48.0)
+            if a.y < b.y { (ax + shift, a.y + a.h, bx - shift, b.y) }
+            else { (ax + shift, a.y, bx - shift, b.y + b.h) }
         }
         let dash = if r.dashed { 5.0 } else { 0.0 }
         cmds.push(.Line { x0, y0, x1, y1, lw: 1.5, rgba: p.line, dash })
-        // Crow's-foot markers on horizontal same-row connections
-        if same_row {
-            let dir = if x1 > x0 { 1.0 } else { -1.0 }
-            if r.left_card.contains("|") {
-                cmds.push(.Line { x0: x0 + dir * 7.0, y0: y0 - 6.0, x1: x0 + dir * 7.0, y1: y0 + 6.0, lw: 1.5, rgba: p.line, dash: 0.0 })
-                cmds.push(.Line { x0: x0 + dir * 11.0, y0: y0 - 6.0, x1: x0 + dir * 11.0, y1: y0 + 6.0, lw: 1.5, rgba: p.line, dash: 0.0 })
-            }
-            if r.right_card.contains("{") || r.right_card.contains("}") {
-                cmds.push(.Line { x0: x1 - dir * 12.0, y0, x1, y1: y1 - 7.0, lw: 1.5, rgba: p.line, dash: 0.0 })
-                cmds.push(.Line { x0: x1 - dir * 12.0, y0, x1, y1: y1 + 7.0, lw: 1.5, rgba: p.line, dash: 0.0 })
-                if r.right_card.contains("o") {
-                    cmds.push(.FillCircle { cx: x1 - dir * 16.0, cy: y1, rx: 4.0, ry: 4.0, rgba: p.bg })
-                    cmds.push(.StrokeCircle { cx: x1 - dir * 16.0, cy: y1, rx: 4.0, ry: 4.0, lw: 1.4, rgba: p.line, dash: 0.0 })
-                } else {
-                    cmds.push(.Line { x0: x1 - dir * 13.0, y0: y1 - 6.0, x1: x1 - dir * 13.0, y1: y1 + 6.0, lw: 1.5, rgba: p.line, dash: 0.0 })
-                }
-            } else if r.right_card.contains("|") {
-                cmds.push(.Line { x0: x1 - dir * 8.0, y0: y1 - 6.0, x1: x1 - dir * 8.0, y1: y1 + 6.0, lw: 1.5, rgba: p.line, dash: 0.0 })
-                if r.right_card.contains("o") {
-                    cmds.push(.FillCircle { cx: x1 - dir * 14.0, cy: y1, rx: 4.0, ry: 4.0, rgba: p.bg })
-                    cmds.push(.StrokeCircle { cx: x1 - dir * 14.0, cy: y1, rx: 4.0, ry: 4.0, lw: 1.4, rgba: p.line, dash: 0.0 })
-                }
-            }
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let length = std.f64.sqrt(dx * dx + dy * dy)
+        if length > 0.0 {
+            er_marker(mut cmds, r.left_card, x0, y0, dx / length, dy / length, p)
+            er_marker(mut cmds, r.right_card, x1, y1, -dx / length, -dy / length, p)
         }
         if !r.label.is_empty() {
             let lw_lbl = est_text_w(r.label, 11.5) + 16.0
-            let t = if same_row { 0.5 } else if ri % 2u64 == 0u64 { 0.34 } else { 0.66 }
-            let mx = x0 + (x1 - x0) * t
-            let my = if same_row { y0 - 18.0 } else { y0 + (y1 - y0) * t - 9.0 }
+            let mx = (x0 + x1) * 0.5
+            let my = if same_row { y0 - 18.0 } else { (y0 + y1) * 0.5 - 9.0 }
             cmds.push(.FillRect { x: mx - lw_lbl * 0.5, y: my, w: lw_lbl, h: 18.0, r: 4.0, rgba: p.bg })
             cmds.push(.Text { x: mx - lw_lbl * 0.5, y: my + 1.0, w: lw_lbl, text: r.label.clone(), size: 11.5, mono: false, bold: false, align: 1u8, rgba: p.muted })
         }
@@ -1758,11 +1816,20 @@ priv fn render_er_diagram(lines: Vec<str>, dark: bool) -> Option<MermaidRender> 
         let cy = ent.y + 28.0
         for ai in 0u64..ent.attrs.len() {
             if ai % 2u64 == 1u64 {
-                cmds.push(.FillRect { x: ent.x + 1.0, y: cy, w: ent.w - 2.0, h: 21.0, r: 0.0, rgba: p.surface_alt })
+                cmds.push(.FillRect { x: ent.x + 1.0, y: cy, w: ent.w - 2.0, h: 25.0, r: 0.0, rgba: p.surface_alt })
             }
             cmds.push(.Line { x0: ent.x, y0: cy, x1: ent.x + ent.w, y1: cy, lw: 0.8, rgba: p.border, dash: 0.0 })
-            cmds.push(.Text { x: ent.x + 10.0, y: cy + 3.0, w: ent.w - 16.0, text: ent.attrs[ai].clone(), size: 11.5, mono: true, bold: false, align: 0u8, rgba: p.fg })
-            cy = cy + 21.0
+            let x = ent.x
+            for col in 0u64..ent.widths.len() {
+                if col > 0u64 {
+                    cmds.push(.Line { x0: x, y0: cy, x1: x, y1: cy + 26.0, lw: 0.8, rgba: p.border, dash: 0.0 })
+                }
+                if col < ent.attrs[ai].len() {
+                    cmds.push(.Text { x: x + 8.0, y: cy + 5.0, w: ent.widths[col] - 16.0, text: ent.attrs[ai][col].clone(), size: 12.0, mono: true, bold: false, align: 0u8, rgba: p.fg })
+                }
+                x = x + ent.widths[col]
+            }
+            cy = cy + 26.0
         }
     }
 
@@ -2635,13 +2702,9 @@ pub fn render_mermaid_any(src: str, dark: bool) -> Option<MermaidRender> {
     if head.starts_with("quadrantchart") { return render_quadrant_diagram(lines, dark) }
 
     if head.starts_with("flowchart") || head.starts_with("graph") {
-        if src.contains("classDef ") || src.contains("style ") {
-            if render_flowchart_fallback(src, dark) is .Some(styled) { return .Some(move styled) }
-        }
-        // 1. Try Blood's built-in Sugiyama flowchart engine after preprocessing `;`, `%%{init}%%`, `style`
-        let norm = preprocess_flowchart(src)
+        // Let the parser resolve classes, shapes and subgraphs together before layout.
         let built_in: Option<mermaid.Scene> = try {
-            let diag = mermaid.parse(norm)?
+            let diag = mermaid.parse(src)?
             let style = styled_mermaid_style(dark)
             .Some(mermaid.layout(diag, style)?)
         } catch {

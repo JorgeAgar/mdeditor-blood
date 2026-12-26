@@ -570,3 +570,75 @@ test "input context fits the protocol limit without splitting UTF-8" {
     assert r.start % 3u64 == 0u64 && r.end % 3u64 == 0u64
     assert b.input_edit(3000u64, 3003u64, 2400u64, 0u64, .None).is_none()
 }
+
+test "class styles preserve flowchart clusters cycles and database nodes" {
+    let src = "flowchart TB\nU[Usuario] --> G[Gateway]\nsubgraph S[Plataforma]\ndirection LR\nG --> A{Autenticado?}\nA -->|Sí| I[Inventario]\nA -->|No| L[Inicio]\nL --> A\nI <--> DB[(Base de datos)]\nend\nI --> U\nclassDef storage fill:#fef3c7,stroke:#d97706,color:#451a03;\nclass DB storage;"
+    for dark in [true, false] {
+        let .Some(scene) = layout_mermaid_diagram(src, dark) else { assert false; return }
+        let cluster = false
+        let database = false
+        let storage_fill = false
+        let user_y = 0.0f64
+        let inventory_y = 0.0f64
+        for cmd in scene.cmds {
+            if cmd is .Text { text, rgba, y, .. } {
+                if text == "Plataforma" { cluster = true }
+                if text == "Base de datos" && rgba == 0x451a03ffu32 { database = true }
+                if text == "Usuario" { user_y = y }
+                if text == "Inventario" { inventory_y = y }
+                assert text != "I <"
+            }
+            if cmd is .FillTri { rgba, .. } && rgba == 0xfef3c7ffu32 { storage_fill = true }
+        }
+        assert cluster && database && storage_fill
+        assert user_y > 0.0 && inventory_y > user_y
+    }
+}
+
+test "ER diagram preserves optional cardinalities and separates key fields" {
+    let src = "erDiagram\nCLIENTE ||--o{ PEDIDO : realiza\nPEDIDO ||--|{ LINEA : contiene\nPEDIDO ||--o| PAGO : tiene\nPEDIDO {\nint cliente_id FK\nstring estado\n}"
+    let .Some(scene) = layout_mermaid_diagram(src, true) else { assert false; return }
+    let circles = 0u64
+    let parent_y = 0.0f64
+    let child_y = 0.0f64
+    let field_x = 0.0f64
+    let key_x = 0.0f64
+    for cmd in scene.cmds {
+        if cmd is .StrokeCircle { .. } { circles = circles + 1u64 }
+        if cmd is .Text { text, x, y, .. } {
+            if text == "CLIENTE" { parent_y = y }
+            if text == "PEDIDO" { child_y = y }
+            if text == "cliente_id" { field_x = x }
+            if text == "FK" { key_x = x }
+        }
+    }
+    assert circles == 2u64
+    assert parent_y > 0.0 && child_y > parent_y
+    assert field_x > 0.0 && key_x > field_x
+}
+
+test "sequence diagram sizes lifelines for numbered responses" {
+    let src = "sequenceDiagram\nautonumber\nAPI->>Inventario: Reservar productos\nInventario-->>API: Reserva confirmada correctamente"
+    let .Some(scene) = layout_mermaid_diagram(src, false) else { assert false; return }
+    let response_w = 0.0f64
+    for cmd in scene.cmds {
+        if cmd is .Text { text, w, .. } && text == "2. Reserva confirmada correctamente" { response_w = w }
+    }
+    assert response_w > 220.0
+}
+
+test "state branches keep transition labels above compound siblings" {
+    let src = "stateDiagram-v2\n[*] --> Pendiente\nPendiente --> Procesando: pago recibido\nPendiente --> Cancelado: vencimiento\nstate Procesando {\n[*] --> Preparando\nPreparando --> Empaquetado\nEmpaquetado --> [*]\n}\nProcesando --> Enviado\nEnviado --> [*]\nCancelado --> [*]"
+    let .Some(scene) = layout_mermaid_diagram(src, true) else { assert false; return }
+    let label_y = 0.0f64
+    let group_y = 0.0f64
+    let sibling_y = 0.0f64
+    for cmd in scene.cmds {
+        if cmd is .Text { text, y, .. } {
+            if text == "vencimiento" { label_y = y }
+            if text == "Procesando" { group_y = y }
+            if text == "Cancelado" { sibling_y = y }
+        }
+    }
+    assert label_y > 0.0 && label_y < group_y && group_y == sibling_y
+}

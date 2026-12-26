@@ -36,7 +36,7 @@ The comparison below records the original baseline. The following notes supersed
 - Selection mapping refuses ambiguous source ranges. Mixed quote/list prefixes, movement through blank lines around fences and exact position restoration need more coverage.
 - Vim counts across multiple formatted blocks, Visual Block column alignment and operator-pending motions still need comparison. Cell navigation uses displayed byte offsets. Scroll anchoring does not yet preserve every pending movement.
 - Non-UTF-8 Linux filenames are not round-tripped. Some read errors are normalized by the runtime. Wayland surrounding-text edits still need a real IME session and exclude table cells, virtual trailing lines and selections over 4,000 bytes.
-- Nested footnote definitions and advanced Rust lexical cases still need comparison. Diagram support covers a subset of Mermaid syntax. C4 uses flowchart layout, flowchart class styling uses the fallback graph layout, and advanced layout and TeX fidelity remain incomplete. Diagram and equation layout, local image decoding and several remote formats still run on the UI thread. Remote downloads have a 64 MiB limit and a 60-second timeout.
+- Nested footnote definitions and advanced Rust lexical cases still need comparison. Diagram support covers a subset of Mermaid syntax. C4 uses flowchart layout, flowchart class styling uses the built-in Mermaid layout, and advanced layout and TeX fidelity remain incomplete. Diagram and equation layout, local image decoding and several remote formats still run on the UI thread. Remote downloads have a 64 MiB limit and a 60-second timeout.
 - Windows and macOS backends remain outstanding.
 
 ## Original comparison
